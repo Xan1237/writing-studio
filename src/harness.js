@@ -419,6 +419,9 @@ function validateContribution(store, c, { index, turnId, record, supplied }) {
   entry.contributionId = contribution.id;
 
   if (type === 'proposal') {
+    // The same edit twice in one reply is noise: keep the first.
+    const dup = Object.values(store.s.proposals).find((p) => p.recordId === record.id && p.targetId === str(c.target_passage_id) && p.original === str(c.original_text) && p.proposed === str(c.proposed_text));
+    if (dup) { entry.outcome = 'duplicate of an earlier suggestion in this reply; not shown'; return null; }
     const operation = c.operation === 'insert_after' ? 'insert_after' : c.operation === 'replace' ? 'replace' : null;
     const pr = store.addProposal({
       turnId, recordId: record.id, contributionId: contribution.id,

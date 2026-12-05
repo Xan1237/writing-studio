@@ -9,6 +9,7 @@ import { Store, StudioError, POLICY_VERSION, DIALS } from './src/state.js';
 import { runTurn } from './src/harness.js';
 import { LivePool, liveSystemPrompt, liveUserMessage, validateLive, partialNotes } from './src/live.js';
 import { INFLUENCES } from './src/library.js';
+import { toMarkdown, toText, toDocx, toReport, fileStem } from './src/export.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 4321);
@@ -168,6 +169,22 @@ const routes = [
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host}`);
   try {
+    if (url.pathname === '/api/export' && req.method === 'GET') {
+      const format = url.searchParams.get('format') || 'md';
+      const notes = url.searchParams.get('notes') === '1';
+      const stem = fileStem(store.s);
+      const out = {
+        md: () => [toMarkdown(store.s, { notes }), 'text/markdown; charset=utf-8', `${stem}.md`],
+        txt: () => [toText(store.s, { notes }), 'text/plain; charset=utf-8', `${stem}.txt`],
+        docx: () => [toDocx(store.s, { notes }), 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', `${stem}.docx`],
+        report: () => [toReport(store.s), 'text/html; charset=utf-8', `${stem}-session-report.html`],
+      }[format];
+      if (!out) return send(res, 400, { error: 'Unknown format' });
+      const [body, type, name] = out();
+      const inline = url.searchParams.get('inline') === '1' && format === 'report';
+      res.writeHead(200, { 'content-type': type, 'content-disposition': `${inline ? 'inline' : 'attachment'}; filename="${name}"`, 'cache-control': 'no-store' });
+      return res.end(body);
+    }
     if (url.pathname === '/api/live' && req.method === 'POST') {
       // Newline-delimited JSON: {type:'marks'} as the reply streams, then {type:'done'}.
       const b = await readBody(req);

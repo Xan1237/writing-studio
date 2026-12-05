@@ -272,3 +272,21 @@ test('live reading: marks stream out of partial replies and only point at real w
   assert.equal(v.notes[0].practiceId, '');
   assert.equal(v.notes[0].suppressedPractice, 'nope');
 });
+
+test('an identical edit proposed twice in one reply is shown once', async () => {
+  const s = seeded();
+  const prop = { ...base, type: 'proposal', operation: 'replace', target_passage_id: 'c', original_text: 'a kind of ', proposed_text: '' };
+  await turnWith(s, [{ ...prop, proposed_text: 'like ' }, { ...prop, proposed_text: 'like ' }]);
+  assert.equal(Object.keys(s.s.proposals).length, 1);
+});
+
+test('exports: markdown, text, a valid .docx package and a session report', async () => {
+  const { toMarkdown, toText, toDocx, toReport } = await import('../src/export.js');
+  const s = seeded();
+  assert.match(toMarkdown(s.s), /Using a map makes me notice less\./);
+  assert.match(toText(s.s), /heron again\./);
+  const docx = toDocx(s.s);
+  assert.equal(docx.readUInt32LE(0), 0x04034b50); // zip local header
+  assert.ok(docx.includes(Buffer.from('word/document.xml')));
+  assert.match(toReport(s.s), /session report/);
+});

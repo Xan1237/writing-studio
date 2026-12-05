@@ -18,7 +18,7 @@ let inspectorTab = 'understanding';
 let focusRecordId = null;
 const openWhy = new Set();
 const expandedRecords = new Set();
-const editing = { understanding: null, instruction: null, record: null, reference: null, policy: null };
+const editing = { understanding: null, instruction: null, record: null, reference: null, policy: null, option: null };
 
 // ---------------------------------------------------------------- API
 
@@ -130,6 +130,8 @@ function insertBlocksAfter(block, texts) {
 }
 
 docEl.addEventListener('input', (e) => {
+  // Only the writing itself: typing in a thread reply or a variation editor is not a document edit.
+  if (!e.target.closest?.('.passage')) return;
   scheduleSync();
   const pEl = e.target.closest?.('.passage');
   const id = pEl?.dataset.id;
@@ -399,6 +401,8 @@ function renderBelow() {
   updateEmpty();
   paintHighlights();
   requestAnimationFrame(layoutMargins);
+  renderReviewBar();
+  if (previewing && !document.contains(previewing)) previewing = null;
 }
 
 function ghostReplace(pr, p) {
@@ -406,9 +410,9 @@ function ghostReplace(pr, p) {
   let body;
   const i = text.indexOf(pr.original);
   if (pr.status === 'pending' && i >= 0) {
-    body = `${esc(text.slice(0, i))}<del>${esc(pr.original)}</del><ins>${esc(pr.proposed)}</ins>${esc(text.slice(i + pr.original.length))}`;
+    body = `${esc(text.slice(0, i))}${wordDiff(pr.original, pr.proposed)}${esc(text.slice(i + pr.original.length))}`;
   } else {
-    body = `<del>${esc(pr.original)}</del><ins>${esc(pr.proposed)}</ins>`;
+    body = wordDiff(pr.original, pr.proposed);
   }
   return `<div class="ghost replace s-${pr.status}" data-proposal="${pr.id}">
     <div class="ghost-text" data-proposed="${pr.id}">${body}</div>
@@ -478,18 +482,35 @@ function contribution(c, t) {
         <div class="ptext">${md(c.text)}</div>
         <div class="meta">${stale ? '<span class="tag">text changed since</span>' : ''}${c.dismissed ? '<span class="tag">dismissed</span>' : `<button class="link" data-dismiss="${c.id}">Dismiss</button>`}${why}</div>${whyPanel(c)}</div>`;
     }
-    case 'options':
+    case 'options': {
+      const targeted = !!(c.targetId && c.optionOriginal);
+      const used = c.options.find((o) => o.proposalId && S.proposals[o.proposalId]?.status === 'accepted');
       return `<div class="pc options">${c.text ? `<div class="ptext">${md(c.text)}</div>` : ''}
-        <div class="alts">${c.options.map((o) => {
-          const prev = o.proposalId && S.proposals[o.proposalId];
-          const pr = prev && ['pending', 'accepted'].includes(prev.status) ? prev : null; // rejected/undone/stale alternatives can be tried again
-          return `<div class="alt"><div class="alt-label">${esc(o.label)}</div><div class="alt-text">${esc(o.text)}</div>
+        <div class="var-head"><span class="var-count">${c.options.length} variation${c.options.length === 1 ? '' : 's'}</span>${targeted ? '<span class="muted">hover to preview in your text · ← → to flip</span>' : ''}</div>
+        <div class="alts ${targeted ? 'targeted' : ''}" data-variations="${c.id}" tabindex="${targeted ? 0 : -1}">${c.options.map((o, idx) => {
+          const pr = o.proposalId && S.proposals[o.proposalId];
+          const isUsed = pr?.status === 'accepted';
+          const editingThis = editing.option === o.id;
+          return `<div class="alt ${isUsed ? 'used' : ''} ${used && !isUsed ? 'dim' : ''}" data-var="${c.id}|${o.id}" data-idx="${idx}">
+            <div class="alt-label">${esc(o.label)}${isUsed ? '<span class="in-draft">✓ in your draft</span>' : ''}</div>
+            ${editingThis ? `<textarea class="alt-edit" data-alt-edit="${o.id}" rows="4">${esc(o.text)}</textarea>`
+              : `<div class="alt-text">${targeted ? changedWords(c.optionOriginal, o.text) : esc(o.text)}</div>`}
             <div class="alt-actions">
-              ${c.targetId ? (pr ? `<span class="muted">${pr.status === 'pending' ? 'on the page ↑' : esc(pr.status)}</span>` : `<button class="btn" data-propose-option="${c.id}|${o.id}">Try it on the page</button>`) : `<button class="btn" data-develop="${t.id}|${esc(o.label)}">Develop this</button>`}
+              ${targeted
+                ? (isUsed ? `<button class="btn" data-undo="${pr.id}">Undo</button>`
+                  : editingThis ? `<button class="btn accept" data-use-option="${c.id}|${o.id}|edit">Use my version</button><button class="link" data-alt-cancel>Cancel</button>`
+                  : `<button class="btn accept" data-use-option="${c.id}|${o.id}">Use this</button><button class="link" data-alt-editbtn="${o.id}">Edit</button>`)
+                : `<button class="btn" data-develop="${t.id}|${esc(o.label)}">Develop this</button>`}
               <button class="link" data-copy="${esc(o.text)}">Copy</button>
             </div></div>`;
         }).join('')}</div>
+        ${targeted ? `<div class="refine" data-refine="${t.id}|${c.id}">
+          <span class="refine-label">More variations:</span>
+          ${['Shorter', 'Bolder', 'Plainer', 'Closer to my voice', 'A different angle'].map((r) => `<button class="refine-chip" data-refine-q="${esc(r)}">${esc(r)}</button>`).join('')}
+          <form class="refine-form" data-refine-form="${t.id}|${c.id}"><input placeholder="…or say how" autocomplete="off"></form>
+        </div>` : ''}
         <div class="meta"><span class="muted">Your original stays as it is until you choose.</span>${why}</div>${whyPanel(c)}</div>`;
+    }
     case 'proposal': {
       const pr = S.proposals[c.proposalId];
       const where = pr.targetId || pr.anchorId;
@@ -570,6 +591,32 @@ function bindActions(root) {
   on('[data-goto-note]', (b) => gotoNote(b.dataset.gotoNote));
   on('[data-copy]', (b) => { navigator.clipboard.writeText(b.dataset.copy); toast('Copied'); });
   on('[data-propose-option]', (b) => { const [cid, oid] = b.dataset.proposeOption.split('|'); act('POST', `/api/contributions/${cid}/options/${oid}/propose`); });
+  on('[data-use-option]', (b) => { const [cid, oid, mode] = b.dataset.useOption.split('|'); useOption(cid, oid, mode === 'edit' ? document.querySelector(`[data-alt-edit="${oid}"]`)?.value : undefined, b); });
+  on('[data-alt-editbtn]', (b) => {
+    editing.option = b.dataset.altEditbtn; clearPreview(); renderBelow();
+    const ta = document.querySelector(`[data-alt-edit="${b.dataset.altEditbtn}"]`);
+    if (ta) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+  });
+  on('[data-alt-cancel]', () => { editing.option = null; renderBelow(); });
+  on('[data-refine-q]', (b) => refineVariations(b.closest('[data-refine]').dataset.refine, b.dataset.refineQ));
+  root.querySelectorAll('[data-refine-form]').forEach((f) => f.addEventListener('submit', (e) => { e.preventDefault(); const v = $('input', f).value.trim(); if (v) refineVariations(f.dataset.refineForm, v); }));
+  root.querySelectorAll('.alts.targeted .alt').forEach((card) => {
+    card.addEventListener('mouseenter', () => previewVariation(card));
+    card.addEventListener('mouseleave', () => clearPreview());
+    card.addEventListener('focusin', () => previewVariation(card));
+  });
+  root.querySelectorAll('.alts.targeted').forEach((box) => box.addEventListener('keydown', (e) => {
+    const cards = [...box.querySelectorAll('.alt')];
+    let i = cards.findIndex((c) => c.classList.contains('previewed'));
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      i = e.key === 'ArrowRight' ? (i + 1) % cards.length : (i - 1 + cards.length) % cards.length;
+      previewVariation(cards[i]);
+    } else if (e.key === 'Enter' && i >= 0) {
+      e.preventDefault();
+      cards[i].querySelector('[data-use-option]')?.click();
+    } else if (e.key === 'Escape') clearPreview();
+  }));
   on('[data-develop]', (b) => { const [tid, label] = b.dataset.develop.split('|'); send(`Develop this direction: ${label}`, { selection: null, threadId: tid }); });
   on('[data-dismiss]', (b) => act('POST', `/api/contributions/${b.dataset.dismiss}/dismiss`));
   on('[data-collapse]', (b) => act('PATCH', `/api/threads/${b.dataset.collapse}`, { collapsed: true }));
@@ -948,6 +995,206 @@ function bindInspector(root) {
   on('[data-rec-toggle]', 'click', (b) => { const id = b.dataset.recToggle; expandedRecords.has(id) ? expandedRecords.delete(id) : expandedRecords.add(id); renderInspector(); });
 }
 
+// ---------------------------------------------------------------- Word-level changes
+
+function tokens(s) { return s.match(/\s+|[\w’'-]+|[^\s\w]/g) || []; }
+function diffTokens(a, b) {
+  const A = tokens(a), B = tokens(b);
+  const n = A.length, m = B.length;
+  const dp = Array.from({ length: n + 1 }, () => new Uint16Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  const ops = [];
+  let i = 0, j = 0;
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { ops.push(['=', A[i]]); i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) ops.push(['-', A[i++]]);
+    else ops.push(['+', B[j++]]);
+  }
+  while (i < n) ops.push(['-', A[i++]]);
+  while (j < m) ops.push(['+', B[j++]]);
+  // merge runs; let whitespace between two changes join the change
+  const out = [];
+  for (const [op, t] of ops) { const last = out[out.length - 1]; if (last && last[0] === op) last[1] += t; else out.push([op, t]); }
+  return out;
+}
+/** Share of the original's words that survive in the new version. */
+function keptShare(ops, a) {
+  const kept = ops.filter(([op]) => op === '=').map(([, t]) => t).join('').replace(/\s+/g, '').length;
+  return kept / Math.max(1, a.replace(/\s+/g, '').length);
+}
+/** Group changes into readable chunks: a short unchanged gap between two changes joins the change. */
+function chunks(ops) {
+  const out = [];
+  for (let k = 0; k < ops.length; k++) {
+    const [op, t] = ops[k];
+    const prev = out[out.length - 1];
+    const nextChange = ops[k + 1] && ops[k + 1][0] !== '=';
+    if (op === '=' && prev && prev.change && nextChange && t.replace(/\s+/g, '').length <= 3) { prev.del += t; prev.ins += t; continue; }
+    if (op === '=') { out.push({ change: false, text: t }); continue; }
+    if (!prev || !prev.change) out.push({ change: true, del: '', ins: '' });
+    const cur = out[out.length - 1];
+    if (op === '-') cur.del += t; else cur.ins += t;
+  }
+  return out;
+}
+/** Track changes: word by word for small edits, whole span when most of it is rewritten. */
+function wordDiff(a, b) {
+  if ((a.length + b.length) > 4000) return `<del>${esc(a)}</del> <ins>${esc(b)}</ins>`;
+  const ops = diffTokens(a, b);
+  if (keptShare(ops, a) < 0.5) return `<del>${esc(a)}</del> <ins>${esc(b)}</ins>`;
+  return chunks(ops).map((c) => (!c.change ? esc(c.text) : `${c.del.trim() ? `<del>${esc(c.del.trimEnd())}</del>` : ''}${c.del.trim() && c.ins.trim() ? ' ' : ''}${c.ins.trim() ? `<ins>${esc(c.ins.trimEnd())}</ins>` : ''}${/\s$/.test(c.ins || c.del) ? ' ' : ''}`)).join('');
+}
+/** The new version with the words it changes highlighted (only when the change is local). */
+function changedWords(a, b) {
+  if ((a.length + b.length) > 4000) return esc(b);
+  const ops = diffTokens(a, b);
+  if (keptShare(ops, a) < 0.4) return esc(b);
+  return chunks(ops).map((c) => (!c.change ? esc(c.text) : c.ins.trim() ? `<mark>${esc(c.ins.trimEnd())}</mark>${/\s$/.test(c.ins) ? ' ' : ''}` : '')).join('');
+}
+
+// ---------------------------------------------------------------- Variations: preview in place, use, refine
+
+let previewing = null;
+function previewVariation(card) {
+  const [cid, oid] = card.dataset.var.split('|');
+  const c = S.contributions[cid];
+  const o = c?.options.find((x) => x.id === oid);
+  const block = c && blockEl(c.targetId);
+  if (!o || !block || editing.option) return;
+  const el = passageEl(c.targetId);
+  const text = el.innerText.replace(/\n+$/, '');
+  const i = text.indexOf(c.optionOriginal);
+  if (i < 0) return;
+  card.closest('.alts').querySelectorAll('.alt').forEach((x) => x.classList.toggle('previewed', x === card));
+  let pv = $('.preview-text', block);
+  if (!pv) { pv = document.createElement('div'); pv.className = 'preview-text'; pv.contentEditable = 'false'; el.after(pv); }
+  pv.innerHTML = `<span class="pv-badge">Preview · ${esc(o.label)}</span>${esc(text.slice(0, i))}${wordDiff(c.optionOriginal, o.text)}${esc(text.slice(i + c.optionOriginal.length))}`;
+  block.classList.add('previewing');
+  previewing = block;
+  hideTip();
+}
+function clearPreview() {
+  if (!previewing) return;
+  previewing.classList.remove('previewing');
+  $('.preview-text', previewing)?.remove();
+  document.querySelectorAll('.alt.previewed').forEach((x) => x.classList.remove('previewed'));
+  previewing = null;
+}
+
+async function useOption(cid, oid, editedText, btn) {
+  if (btn) btn.disabled = true;
+  clearPreview();
+  editing.option = null;
+  await syncNow();
+  try {
+    let st = await api('POST', `/api/contributions/${cid}/options/${oid}/propose`, {});
+    const o = st.contributions[cid].options.find((x) => x.id === oid);
+    st = await api('POST', `/api/proposals/${o.proposalId}/accept`, { passages: domPassages(), editedText });
+    applyState(st, { doc: true });
+    const pr = st.proposals[o.proposalId];
+    flash(blockEl(pr.applied?.passageId));
+    scheduleLive(pr.applied?.passageId, 200);
+    toast(`Used “${o.label}”.`, false, { label: 'Undo', fn: () => act('POST', `/api/proposals/${pr.id}/undo`, { passages: domPassages() }, true) });
+  } catch (e) { toast(e.message, true); renderBelow(); }
+}
+
+function refineVariations(key, how) {
+  const [tid, cid] = key.split('|');
+  const c = S.contributions[cid];
+  const ask = /^(shorter|bolder|plainer|closer to my voice|a different angle)$/i.test(how) ? how.toLowerCase() : how;
+  send(`Give me a fresh set of variations of “${c.optionOriginal}” — ${ask}. Keep my meaning unless I said otherwise.`, { selection: null, threadId: tid });
+}
+
+// ---------------------------------------------------------------- Review bar for suggestions on the page
+
+let reviewIdx = 0;
+function pendingProposals() {
+  const order = new Map(domPassages().map((p, i) => [p.id, i]));
+  return Object.values(S?.proposals || {}).filter((p) => p.status === 'pending')
+    .sort((a, b) => (order.get(a.targetId || a.anchorId) ?? -1) - (order.get(b.targetId || b.anchorId) ?? -1));
+}
+function renderReviewBar() {
+  const bar = $('#review');
+  const list = pendingProposals();
+  if (!list.length) { bar.classList.add('hidden'); return; }
+  reviewIdx = Math.min(reviewIdx, list.length - 1);
+  bar.classList.remove('hidden');
+  bar.innerHTML = `<span class="rv-spark">✦</span><span class="rv-count">${list.length} suggestion${list.length === 1 ? '' : 's'} on the page</span>
+    <button class="rv-btn" data-rv="prev" title="Previous">↑</button><button class="rv-btn" data-rv="next" title="Next">↓</button>
+    <span class="rv-sep"></span>
+    <button class="rv-btn strong" data-rv="accept" title="Accept this one (⌘↵)">Accept</button><button class="rv-btn" data-rv="reject" title="Reject this one">Reject</button>
+    ${list.length > 1 ? '<span class="rv-sep"></span><button class="rv-btn" data-rv="accept-all">Accept all</button><button class="rv-btn" data-rv="reject-all">Reject all</button>' : ''}`;
+  bar.querySelectorAll('[data-rv]').forEach((b) => b.addEventListener('click', () => reviewAction(b.dataset.rv)));
+}
+function focusReview(i) {
+  const list = pendingProposals();
+  if (!list.length) return;
+  reviewIdx = (i + list.length) % list.length;
+  const el = document.querySelector(`.ghost[data-proposal="${list[reviewIdx].id}"]`);
+  document.querySelectorAll('.ghost.current').forEach((g) => g.classList.remove('current'));
+  if (el) { el.classList.add('current'); el.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+}
+async function reviewAction(kind) {
+  const list = pendingProposals();
+  if (!list.length) return;
+  const cur = list[Math.min(reviewIdx, list.length - 1)];
+  if (kind === 'next') return focusReview(reviewIdx + 1);
+  if (kind === 'prev') return focusReview(reviewIdx - 1);
+  if (kind === 'accept') return accept(cur.id);
+  if (kind === 'reject') return act('POST', `/api/proposals/${cur.id}/reject`);
+  if (kind === 'accept-all' || kind === 'reject-all') {
+    await syncNow();
+    let ok = 0, failed = 0, st = null;
+    for (const p of list) {
+      try {
+        st = kind === 'accept-all' ? await api('POST', `/api/proposals/${p.id}/accept`, { passages: domPassages() }) : await api('POST', `/api/proposals/${p.id}/reject`);
+        ok++;
+        if (kind === 'accept-all') { applyState(st, { doc: true }); }
+      } catch { failed++; }
+    }
+    if (st) applyState(st, { doc: kind === 'accept-all' });
+    toast(`${kind === 'accept-all' ? 'Accepted' : 'Rejected'} ${ok}${failed ? ` · ${failed} could not be applied (the text had changed)` : ''}`);
+  }
+}
+document.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter' && pendingProposals().length && !e.target.closest?.('form')) { e.preventDefault(); reviewAction('accept'); }
+});
+
+// ---------------------------------------------------------------- Downloads
+
+function renderExportMenu() {
+  const m = $('#export-menu');
+  m.innerHTML = `
+    <div class="em-title">Download your writing</div>
+    <a class="em-item" data-fmt="docx"><span class="em-ico">W</span><span><b>Word document</b><small>.docx — opens in Word, Pages, Google Docs</small></span></a>
+    <a class="em-item" data-fmt="md"><span class="em-ico">M↓</span><span><b>Markdown</b><small>.md — for Notion, Obsidian, GitHub, blogs</small></span></a>
+    <a class="em-item" data-fmt="txt"><span class="em-ico">Tt</span><span><b>Plain text</b><small>.txt</small></span></a>
+    <button class="em-item" data-print><span class="em-ico">⎙</span><span><b>Print or save as PDF</b><small>Clean pages, no interface</small></span></button>
+    <label class="em-check"><input type="checkbox" id="em-notes"> Include the Partner’s notes and open questions</label>
+    <div class="em-sep"></div>
+    <a class="em-item" data-fmt="report"><span class="em-ico">✦</span><span><b>Session report</b><small>Your writing plus every exchange: what was suggested, cited, accepted or rejected</small></span></a>
+    <a class="em-item sub" href="/api/export?format=report&inline=1" target="_blank" rel="noopener"><span class="em-ico">↗</span><span><b>Open the report in a new tab</b></span></a>
+    <button class="em-item" data-copy-all><span class="em-ico">⧉</span><span><b>Copy text</b><small>To the clipboard</small></span></button>`;
+  m.querySelectorAll('[data-fmt]').forEach((a) => a.addEventListener('click', async () => {
+    await syncNow();
+    const notes = $('#em-notes').checked && a.dataset.fmt !== 'report' ? '&notes=1' : '';
+    const link = document.createElement('a');
+    link.href = `/api/export?format=${a.dataset.fmt}${notes}`;
+    document.body.appendChild(link); link.click(); link.remove();
+    toggleExport(false);
+    toast({ docx: 'Downloading Word document', md: 'Downloading Markdown', txt: 'Downloading text', report: 'Downloading session report' }[a.dataset.fmt]);
+  }));
+  $('[data-print]', m).addEventListener('click', () => { toggleExport(false); document.body.classList.toggle('print-notes', $('#em-notes').checked); setTimeout(() => window.print(), 50); });
+  $('[data-copy-all]', m).addEventListener('click', async () => { await navigator.clipboard.writeText(domPassages().map((p) => p.text).filter((t) => t.trim()).join('\n\n')); toggleExport(false); toast('Writing copied'); });
+}
+function toggleExport(force) {
+  const m = $('#export-menu');
+  const open = force ?? m.classList.contains('hidden');
+  if (open) { renderExportMenu(); m.classList.remove('hidden'); } else m.classList.add('hidden');
+}
+$('#copy-btn').addEventListener('click', (e) => { e.stopPropagation(); toggleExport(); });
+document.addEventListener('click', (e) => { if (!e.target.closest?.('#export-menu, #copy-btn')) $('#export-menu')?.classList.add('hidden'); });
+
 // ---------------------------------------------------------------- Live reading
 
 let liveOn = localStorage.getItem('ws-live') !== 'off';
@@ -1187,10 +1434,7 @@ function renderStatus() {
   el.title = `Runs through your local claude CLI (model: ${S.meta.model})`;
 }
 
-$('#copy-btn').addEventListener('click', async () => {
-  await navigator.clipboard.writeText(domPassages().map((p) => p.text).filter((t) => t.trim()).join('\n\n'));
-  toast('Writing copied');
-});
+
 
 $('#reset-btn').addEventListener('click', async () => {
   if (!confirm('Start a new session? The draft, threads and records will be cleared.')) return;

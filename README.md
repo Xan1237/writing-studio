@@ -15,7 +15,7 @@ Requirements: Node 20+ and Claude Code installed and logged in (`claude` on your
 npm start
 ```
 
-Open http://127.0.0.1:4321. A 2½-minute demo of a real session is in [`demo.mp4`](demo.mp4).
+Open http://127.0.0.1:4321. A demo of a real session (variations, inline edits and downloads) is in [`demo.mp4`](demo.mp4).
 
 ## Live reading
 
@@ -37,6 +37,19 @@ reply streams, so an underline appears as soon as the Partner has written its sp
 used after you've typed on. The live layer uses `sonnet` at `low` effort by default (measured at about
 2.3–2.5s for a whole read, with the first mark much sooner). ⌘K requests still use the main model.
 Live marks are annotations only: they never change the draft.
+
+## Downloads
+
+**Download ▾** in the top bar:
+
+- **Word (.docx)**, **Markdown** or **plain text**, optionally with the Partner's notes and open questions
+  (shaded callouts in Word, quotes in Markdown).
+- **Print / Save as PDF**: clean pages with just the writing (or with the notes).
+- **Session report** (HTML): your writing, how the Partner was set up, what it understood, and every exchange.
+  For each one it shows what was suggested, the practices cited, and whether you accepted, rejected or edited it.
+- **Copy text**.
+
+![Variations previewed in place](screenshot-variations.png)
 
 ## My Partner
 
@@ -65,9 +78,9 @@ so you can see the difference.
 | -- | -- |
 | **Selection** | Select any words and a ✦ Ask prompt appears next to them (or press ⌘K / Ctrl-K). The selection stays highlighted while the Partner works on it. |
 | **Conversation** | The exchange appears as a thread right under the passage it concerns. Reply in place, and the reply keeps the same target. Fold a thread with –. With nothing selected, ⌘K or the bar at the bottom talks about the whole piece. |
-| **Alternatives** | Different readings, directions or wordings appear side by side. *Try it on the page* turns one into a proposal on that passage. Your original is untouched until you choose. |
+| **Variations** | Different versions appear side by side, with the words each one changes highlighted. **Hover over a card, or use ← →, to preview it in your paragraph** with the changes tracked. Move away and your original is back. **Use this** applies it (with Undo), **Edit** lets you adjust it before using it, and **More variations**: *Shorter · Bolder · Plainer · Closer to my voice · A different angle* (or say how) brings a fresh set for the same line. |
 | **Annotations** | The Partner highlights the exact words it is pointing at. If you change those words, the note is marked as no longer matching the text. It never points at the wrong text. |
-| **Proposed edits** | These appear as track changes in place (struck-through and inserted text). New material the Partner drafts appears as a draft paragraph where it would go. You can Accept, Edit, then accept, or Reject, and Undo from the toast. |
+| **Proposed edits** | Tracked changes in your text that mark only the words that change; a heavy rewrite shows as the old text, then the new. Drafted material appears as a draft paragraph where it would go. Accept, Edit, then accept, or Reject; Undo from the toast. With suggestions waiting, a **review bar** steps through them (↑ ↓) with Accept, Reject, **Accept all** and **Reject all**, and ⌘↵ accepts the current one. |
 | **Inspector** | **My Partner** (top right); see below. **Why?** on any contribution shows the reason given, the practices cited and what happened. |
 
 Click 🔓 in the left margin to **keep** a passage. The Partner's edits to it are then blocked.
