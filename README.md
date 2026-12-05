@@ -15,7 +15,7 @@ Requirements: Node 20+ and Claude Code installed and logged in (`claude` on your
 npm start
 ```
 
-Open http://127.0.0.1:4321.
+Open http://127.0.0.1:4321. A 2½-minute demo of a real session is in [`demo.mp4`](demo.mp4).
 
 ## Live reading
 
@@ -38,6 +38,27 @@ used after you've typed on. The live layer uses `sonnet` at `low` effort by defa
 2.3–2.5s for a whole read, with the first mark much sooner). ⌘K requests still use the main model.
 Live marks are annotations only: they never change the draft.
 
+## My Partner
+
+Open **My Partner** (top right) to see and change how the Partner helps. The writing stays visible
+beside the panel. When you change a setting, the paragraph you were working on is re-read at once,
+so you can see the difference.
+
+- **How it helps:** four dials (Challenge, Initiative, Teaching, Live marks). Each shows the exact
+  plain-language instruction it sends. Your own instructions are cards with on/off switches and
+  click-to-edit text. One-click suggestions. Partner-suggested instructions can be approved inline.
+- **What it knows:** what the Partner believes about you and the piece, with guesses marked.
+  Click to correct it, or × to forget it.
+- **Craft:** influences (Paul Graham, Pullum, Pattison, …) with every practice behind them.
+  Search, switch practices on or off (one at a time or a whole influence), or *Adapt* one in your own words.
+  The source link stays attached.
+- **References:** sources for the piece. Material, Guidance or Both decides whether a source can
+  change how the Partner behaves.
+- **Activity:** a timeline of requests. Each shows what changed since the last one (+/− practices
+  and instructions), what the Partner did and cited, what happened to your writing, and the exact request.
+
+![My Partner](screenshot-partner.png)
+
 ## Working with the Partner
 
 | Primitive | How it works on the page |
@@ -47,7 +68,7 @@ Live marks are annotations only: they never change the draft.
 | **Alternatives** | Different readings, directions or wordings appear side by side. *Try it on the page* turns one into a proposal on that passage. Your original is untouched until you choose. |
 | **Annotations** | The Partner highlights the exact words it is pointing at. If you change those words, the note is marked as no longer matching the text. It never points at the wrong text. |
 | **Proposed edits** | These appear as track changes in place (struck-through and inserted text). New material the Partner drafts appears as a draft paragraph where it would go. You can Accept, Edit, then accept, or Reject, and Undo from the toast. |
-| **Inspector** | **My Partner** (top right) has understanding, instructions, the practice library, references and full contribution records. **Why?** on any contribution shows the reason given, the practices cited and what happened. |
+| **Inspector** | **My Partner** (top right); see below. **Why?** on any contribution shows the reason given, the practices cited and what happened. |
 
 Click 🔓 in the left margin to **keep** a passage. The Partner's edits to it are then blocked.
 

@@ -18,7 +18,7 @@ let inspectorTab = 'understanding';
 let focusRecordId = null;
 const openWhy = new Set();
 const expandedRecords = new Set();
-const editing = { understanding: null, instruction: null, record: null, reference: null };
+const editing = { understanding: null, instruction: null, record: null, reference: null, policy: null };
 
 // ---------------------------------------------------------------- API
 
@@ -510,6 +510,9 @@ function contribution(c, t) {
     }
     case 'policy_update': {
       const ps = S.policySuggestions[c.policySuggestionId];
+      if (ps?.status === 'pending' && editing.policy === ps.id) {
+        return `<div class="pc chip"><input class="inline-edit" data-pol-inline="${ps.id}" value="${esc(ps.text)}"><button class="btn accept" data-pol-inline-save="${ps.id}">Use it</button><button class="link" data-pol-inline-cancel>Cancel</button></div>`;
+      }
       return `<div class="pc chip"><span class="tag policy">Suggested instruction</span> ${esc(c.text)}
         ${ps?.status === 'pending' ? `<button class="btn accept" data-policy="${ps.id}|approve">Use it</button><button class="link" data-policy="${ps.id}|edit">Edit</button><button class="link" data-policy="${ps.id}|decline">No</button>` : `<span class="muted">${esc(ps?.status)}</span>`}${why}${whyPanel(c)}</div>`;
     }
@@ -572,10 +575,12 @@ function bindActions(root) {
   on('[data-collapse]', (b) => act('PATCH', `/api/threads/${b.dataset.collapse}`, { collapsed: true }));
   on('[data-expand]', (b) => act('PATCH', `/api/threads/${b.dataset.expand}`, { collapsed: false }));
   on('[data-u-correct]', (b) => { editing.understanding = b.dataset.uCorrect; renderBelow(); root.querySelector?.(`[data-u-inline="${b.dataset.uCorrect}"]`)?.focus(); });
-  on('[data-u-inline-save]', (b) => { const id = b.dataset.uInlineSave; const text = document.querySelector(`[data-u-inline="${id}"]`).value; editing.understanding = null; act('PATCH', `/api/understanding/${id}`, { text }); });
+  on('[data-u-inline-save]', (b) => { const id = b.dataset.uInlineSave; const text = document.querySelector(`[data-u-inline="${id}"]`).value; editing.understanding = null; steer('PATCH', `/api/understanding/${id}`, { text }, 'Corrected — the Partner will use your version'); });
   on('[data-u-inline-cancel]', () => { editing.understanding = null; renderBelow(); });
   on('[data-remove-understanding]', (b) => act('DELETE', `/api/understanding/${b.dataset.removeUnderstanding}`));
   on('[data-policy]', (b) => decidePolicy(...b.dataset.policy.split('|')));
+  on('[data-pol-inline-save]', (b) => { const id = b.dataset.polInlineSave; const text = document.querySelector(`[data-pol-inline="${id}"]`).value; editing.policy = null; steer('POST', `/api/policy-suggestions/${id}`, { approve: true, text }, 'Instruction added'); });
+  on('[data-pol-inline-cancel]', () => { editing.policy = null; renderBelow(); });
   on('[data-open-record]', (b) => { focusRecordId = b.dataset.openRecord; expandedRecords.add(focusRecordId); openInspector('records'); });
   root.querySelectorAll('[data-reply]').forEach((f) => f.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -619,13 +624,8 @@ function askFresh(id) {
 }
 
 async function decidePolicy(id, action) {
-  if (action === 'edit') {
-    const ps = S.policySuggestions[id];
-    const text = prompt('Edit the instruction before using it:', ps.text);
-    if (text == null) return;
-    return act('POST', `/api/policy-suggestions/${id}`, { approve: true, text });
-  }
-  return act('POST', `/api/policy-suggestions/${id}`, { approve: action === 'approve' });
+  if (action === 'edit') { editing.policy = id; renderBelow(); document.querySelector(`[data-pol-inline="${id}"]`)?.focus(); return; }
+  return steer('POST', `/api/policy-suggestions/${id}`, { approve: action === 'approve' }, action === 'approve' ? 'Instruction added' : 'Declined');
 }
 
 function flash(el) {
@@ -641,205 +641,311 @@ function gotoNote(id) {
   if (r) { const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); }
 }
 
-// ---------------------------------------------------------------- Inspector
+// ---------------------------------------------------------------- Inspector ("My Partner")
 
 const inspector = $('#inspector');
+const TABS = [
+  ['helps', 'How it helps'],
+  ['knows', 'What it knows'],
+  ['craft', 'Craft'],
+  ['references', 'References'],
+  ['activity', 'Activity'],
+];
+const TAB_ALIAS = { understanding: 'knows', instructions: 'helps', library: 'craft', records: 'activity' };
+let craftQuery = '';
+const openInfluences = new Set();
+let lastActivePassage = null;
+docEl.addEventListener('focusin', (e) => { const id = e.target.closest?.('.passage')?.dataset.id; if (id) lastActivePassage = id; });
+
 function openInspector(tab) {
-  if (tab) inspectorTab = tab;
+  if (tab) inspectorTab = TAB_ALIAS[tab] || tab;
+  if (!TABS.some(([k]) => k === inspectorTab)) inspectorTab = 'helps';
   inspector.classList.remove('hidden');
+  document.body.classList.add('inspecting');
   $('#partner-btn').setAttribute('aria-expanded', 'true');
   renderInspector();
-  if (focusRecordId) setTimeout(() => document.getElementById(`rec-${focusRecordId}`)?.scrollIntoView({ block: 'start' }), 0);
+  if (focusRecordId) setTimeout(() => document.getElementById(`rec-${focusRecordId}`)?.scrollIntoView({ block: 'start', behavior: 'smooth' }), 0);
+}
+function closeInspector() {
+  inspector.classList.add('hidden');
+  document.body.classList.remove('inspecting');
+  $('#partner-btn').setAttribute('aria-expanded', 'false');
 }
 $('#partner-btn').addEventListener('click', () => (inspector.classList.contains('hidden') ? openInspector() : closeInspector()));
 $('#close-inspector').addEventListener('click', closeInspector);
-function closeInspector() { inspector.classList.add('hidden'); $('#partner-btn').setAttribute('aria-expanded', 'false'); }
-document.querySelectorAll('.tab').forEach((t) => t.addEventListener('click', () => { inspectorTab = t.dataset.tab; focusRecordId = null; renderInspector(); }));
+
+// A settings change reaches the next request; show it by re-reading the paragraph you are on.
+async function steer(method, url, body, msg = 'Saved — the Partner will use this from now on') {
+  try {
+    applyState(await api(method, url, body));
+    toast(msg);
+    flashSummary();
+    const ids = [lastActivePassage, ...domPassages().filter((p) => p.text.trim()).map((p) => p.id).reverse()].filter(Boolean);
+    const target = ids.find((id) => passageEl(id)?.textContent.trim());
+    if (target && liveOn && liveAvailable()) setTimeout(() => liveReadNow(target, { force: true }), 600);
+  } catch (e) { toast(e.message, true); }
+}
+function flashSummary() { const el = $('.pp-summary'); if (el) { el.classList.remove('pulse'); void el.offsetWidth; el.classList.add('pulse'); } }
 
 function renderInspector() {
   if (!S || inspector.classList.contains('hidden')) return;
-  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === inspectorTab));
   const body = $('#inspector-body');
   const scroll = body.scrollTop;
-  const render = { understanding: renderUnderstanding, instructions: renderInstructions, library: renderLibrary, references: renderReferences, records: renderRecords }[inspectorTab];
+  const activeIns = S.instructions.filter((i) => i.active).length;
+  const activeRec = S.library.filter((r) => r.active).length;
+  const known = S.understanding.filter((u) => u.status === 'active').length;
+  const pending = Object.values(S.policySuggestions).filter((p) => p.status === 'pending').length;
+  $('#inspector-head-body').innerHTML = `
+    <div class="pp-card">
+      <div class="pp-avatar">✦</div>
+      <div class="pp-meta">
+        <div class="pp-name">Your Partner</div>
+        <div class="pp-summary">Follows <b>${activeIns}</b> instruction${activeIns === 1 ? '' : 's'} · draws on <b>${activeRec}</b> practices · knows <b>${known}</b> thing${known === 1 ? '' : 's'} about you</div>
+        <div class="pp-status">${S.meta.live && liveOn ? `<span class="dot on"></span>Reading along (${esc(S.meta.liveModel)})` : '<span class="dot"></span>Live reading off'} · answers with ${esc(S.meta.model === 'claude CLI default' ? 'your Claude' : S.meta.model)}</div>
+      </div>
+    </div>
+    <nav class="pp-tabs" role="tablist">${TABS.map(([k, label]) => `<button role="tab" class="pp-tab ${k === inspectorTab ? 'active' : ''}" data-tab="${k}">${label}${k === 'helps' && pending ? `<span class="badge-dot">${pending}</span>` : ''}</button>`).join('')}</nav>`;
+  $('#inspector-head-body').querySelectorAll('[data-tab]').forEach((b) => b.addEventListener('click', () => { inspectorTab = b.dataset.tab; focusRecordId = null; renderInspector(); $('#inspector-body').scrollTop = 0; }));
+  const render = { helps: renderHelps, knows: renderKnows, craft: renderCraft, references: renderReferences, activity: renderActivity }[inspectorTab];
   body.innerHTML = render();
   bindInspector(body);
-  bindCardActions(body);
   body.scrollTop = scroll;
 }
 
-const CATS = ['person', 'undertaking', 'work', 'relationship'];
-function renderUnderstanding() {
-  const active = S.understanding.filter((u) => u.status === 'active');
-  const removed = S.understanding.filter((u) => u.status === 'removed');
-  const turnIndex = Object.fromEntries(S.conversation.filter((m) => m.role === 'writer').map((m, i) => [m.turnId, { i: i + 1, text: m.text }]));
-  const entry = (u) => editing.understanding === u.id
-    ? `<div class="entry editing"><textarea data-u-text="${u.id}" rows="2">${esc(u.text)}</textarea>
-        <div class="row"><select data-u-cat="${u.id}">${CATS.map((c) => `<option ${c === u.category ? 'selected' : ''}>${c}</option>`).join('')}</select>
-        <button class="small primary" data-u-save="${u.id}">Save correction</button><button class="small" data-u-cancel>Cancel</button></div></div>`
-    : `<div class="entry"><div>${esc(u.text)}</div>
-        <div class="row"><span class="basis b-${u.basis}">${u.basis}</span>
-        <span class="muted small">${u.source.by === 'writer' ? 'added by you' : u.source.by === 'writer_correction' ? 'corrected by you' : `from exchange ${turnIndex[u.source.turnId]?.i ?? '?'}: “${esc(short(turnIndex[u.source.turnId]?.text, 60))}”`}</span>
-        <button class="small" data-u-edit="${u.id}">Correct</button><button class="small" data-u-remove="${u.id}">Remove</button></div></div>`;
-  return `<p class="muted small">What the Partner knows (stated) or infers about you and the work. Corrections reach the next request.</p>
-    ${CATS.map((c) => `<h3>${c[0].toUpperCase() + c.slice(1)}</h3>${active.filter((u) => u.category === c).map(entry).join('') || '<div class="muted small">Nothing yet.</div>'}`).join('')}
-    <h3>Add something the Partner should know</h3>
-    <div class="row"><select id="u-new-cat">${CATS.map((c) => `<option>${c}</option>`).join('')}</select><input id="u-new-text" placeholder="e.g. I'm writing for a general reader"><button class="small" id="u-add">Add</button></div>
-    ${removed.length ? `<details><summary class="muted small">${removed.length} removed</summary>${removed.map((u) => `<div class="entry muted"><s>${esc(u.text)}</s></div>`).join('')}</details>` : ''}`;
-}
-
-function renderInstructions() {
-  const pending = Object.values(S.policySuggestions).filter((p) => p.status === 'pending');
-  return `<p class="muted small">Plain-language directions about how the Partner helps: challenge, exploration, teaching or delegation. Your edits take effect on the next request.</p>
-    ${S.instructions.map((i) => editing.instruction === i.id
-      ? `<div class="entry editing"><textarea data-i-text="${i.id}" rows="2">${esc(i.text)}</textarea><div class="row"><button class="small primary" data-i-save="${i.id}">Save</button><button class="small" data-i-cancel>Cancel</button></div></div>`
-      : `<div class="entry ${i.active ? '' : 'inactive'}"><div>${esc(i.text)}</div><div class="row">
-          <label class="switch"><input type="checkbox" data-i-toggle="${i.id}" ${i.active ? 'checked' : ''}> active</label>
-          <span class="muted small">v${i.version} · ${i.origin === 'writer' ? 'yours' : 'Partner-suggested, approved by you'}</span>
-          <button class="small" data-i-edit="${i.id}">Edit</button><button class="small" data-i-del="${i.id}">Delete</button></div></div>`).join('') || '<div class="muted small">No instructions yet. The default collaboration policy applies.</div>'}
-    <h3>Add an instruction</h3>
-    <textarea id="i-new" rows="2" placeholder="e.g. Ask me for a counterexample when I overgeneralise."></textarea>
-    <div class="row"><button class="small primary" id="i-add">Add instruction</button></div>
-    ${pending.length ? `<h3>Suggested by the Partner</h3>${pending.map((p) => `<div class="entry"><div>${esc(p.text)}</div><div class="muted small">${esc(p.reason)}</div><div class="row"><button class="small primary" data-policy="${p.id}|approve">Approve</button><button class="small" data-policy="${p.id}|edit">Edit &amp; approve</button><button class="small" data-policy="${p.id}|decline">Decline</button></div></div>`).join('')}` : ''}`;
-}
-
-let libFilter = 'all';
-function renderLibrary() {
-  const infl = Object.fromEntries(S.meta.influences.map((i) => [i.id, i]));
-  const types = { all: 'All', writing_craft: 'Writing craft', intellectual_craft: 'Intellectual craft', structure: 'Structures', personal: 'Mine' };
-  const records = S.library.filter((r) => libFilter === 'all' || r.type === libFilter);
-  const groups = {};
-  for (const r of records) (groups[r.influence] ||= []).push(r);
-  const activeCount = S.library.filter((r) => r.active).length;
-  const rec = (r) => editing.record === r.id
-    ? `<div class="entry editing">${['title', 'principle', 'notice', 'try', 'conditions'].map((k) => `<label class="field">${k}<textarea data-r-field="${k}" rows="${k === 'title' ? 1 : 2}">${esc(r[k])}</textarea></label>`).join('')}
-        <div class="row"><button class="small primary" data-r-save="${r.id}">Save adaptation</button><button class="small" data-r-cancel>Cancel</button></div></div>`
-    : `<div class="entry practice ${r.active ? '' : 'inactive'}">
-        <div class="row space"><b>${esc(r.title)}</b><label class="switch"><input type="checkbox" data-r-toggle="${r.id}" ${r.active ? 'checked' : ''}> active</label></div>
-        <div class="muted small">${esc(r.id)} · v${r.version} · ${esc(types[r.type] || r.type)}${r.adaptedByWriter ? ' · <b>adapted by you</b>' : ''}</div>
-        ${r.principle ? `<div class="small"><span class="k">Principle</span> ${esc(r.principle)}</div>` : ''}
-        ${r.notice ? `<div class="small"><span class="k">Notice</span> ${esc(r.notice)}</div>` : ''}
-        ${r.try && r.try !== r.principle ? `<div class="small"><span class="k">Try</span> ${esc(r.try)}</div>` : ''}
-        ${r.conditions ? `<div class="small"><span class="k">Conditions</span> ${esc(r.conditions)}</div>` : ''}
-        ${r.adaptedFrom ? `<details class="small"><summary>Original (v${r.adaptedFrom.version})</summary>${['principle', 'notice', 'try', 'conditions'].filter((k) => r.adaptedFrom[k]).map((k) => `<div><span class="k">${k}</span> ${esc(r.adaptedFrom[k])}</div>`).join('')}</details>` : ''}
-        <div class="row">${(r.sources || []).map((s) => `<a class="small" href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.label)}</a>`).join(' · ')}<button class="small" data-r-edit="${r.id}">Edit</button></div>
-      </div>`;
-  return `<p class="muted small">Source-linked practices supplied to the Partner. ${activeCount} active will be sent on the next request. Adapting a practice keeps its attribution.</p>
-    <div class="row filters">${Object.entries(types).map(([k, v]) => `<button class="chip ${libFilter === k ? 'on' : ''}" data-lib-filter="${k}">${v}</button>`).join('')}</div>
-    ${Object.entries(groups).map(([inf, rs]) => `<h3>${esc(infl[inf]?.name || 'Personal')}${infl[inf]?.source ? ` <a class="small" href="${esc(infl[inf].source.url)}" target="_blank" rel="noopener">source</a>` : ''}</h3>${rs.map(rec).join('')}`).join('')}
-    <h3>Add a personal practice</h3>
-    <input id="r-new-title" placeholder="Title, e.g. Ask for the counterexample">
-    <textarea id="r-new-principle" rows="2" placeholder="Principle or what to try, in plain language"></textarea>
-    <input id="r-new-conditions" placeholder="Conditions or exceptions (optional)">
-    <div class="row"><button class="small primary" id="r-add">Add practice</button></div>`;
-}
-
-function renderReferences() {
-  const roleLabel = { material: 'Material for the writing', guidance: 'Shapes how the Partner helps', both: 'Both' };
-  return `<p class="muted small">Material available to this work. A reference only shapes the Partner’s behaviour if you explicitly adopt it as guidance. Automatic URL extraction is not available; add a description or paste text.</p>
-    ${S.references.map((r) => `<div class="entry"><div class="row space"><b>${esc(r.title)}</b><button class="small" data-ref-del="${r.id}">Remove</button></div>
-      ${r.url ? `<a class="small" href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.url)}</a>` : ''}
-      ${r.description ? `<div class="small">${esc(r.description)}</div>` : ''}
-      ${r.text ? `<details class="small"><summary>Text (${r.text.length} chars)</summary><pre>${esc(r.text)}</pre></details>` : ''}
-      <div class="row"><label class="small">Role <select data-ref-role="${r.id}">${Object.entries(roleLabel).map(([k, v]) => `<option value="${k}" ${r.role === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label></div></div>`).join('') || '<div class="muted small">No references yet.</div>'}
-    <h3>Add a reference</h3>
-    <input id="ref-title" placeholder="Title">
-    <input id="ref-url" placeholder="Source link (optional)">
-    <textarea id="ref-desc" rows="2" placeholder="Description — what it is and why it matters"></textarea>
-    <textarea id="ref-text" rows="3" placeholder="Pasted text (optional)"></textarea>
-    <div class="row"><label class="small">Role <select id="ref-role"><option value="material">Material for the writing</option><option value="guidance">Shapes how the Partner helps</option><option value="both">Both</option></select></label>
-    <button class="small primary" id="ref-add">Add reference</button></div>`;
-}
-
-function renderRecords() {
-  const next = S.nextRequest;
-  const nextBox = `<div class="entry next"><b>Next request will include</b>
-    <div class="small">Policy <code>${esc(S.meta.policyVersion)}</code> · model <code>${esc(S.meta.model)}</code> · ${S.meta.mode === 'mock' ? '<b class="warn">MOCK mode</b>' : 'live via local claude CLI'}</div>
-    <div class="small"><span class="k">Instructions</span> ${next.instructions.length ? next.instructions.map((i) => `“${esc(i.text)}” <span class="muted">v${i.version}</span>`).join('; ') : '<span class="muted">none</span>'}</div>
-    <div class="small"><span class="k">Active practices</span> ${next.activeRecords.length}: <span class="muted">${next.activeRecords.map((r) => `${esc(r.id)}@v${r.version}`).join(', ')}</span></div>
-    <div class="small"><span class="k">Understanding</span> ${next.understanding.length ? next.understanding.map((u) => `${esc(u.text)} <span class="muted">(${u.basis})</span>`).join('; ') : '<span class="muted">none</span>'}</div>
-    <div class="small"><span class="k">References</span> ${next.references.length ? next.references.map((r) => `${esc(r.title)} <span class="muted">(${r.role})</span>`).join('; ') : '<span class="muted">none</span>'}</div></div>`;
-  const prev = (i) => S.records[i - 1];
-  const diffCfg = (rec, i) => {
-    const p = prev(i);
-    if (!p) return '';
-    const a = new Set(p.request.activeRecords.map((r) => `${r.id}@${r.version}`));
-    const b = new Set(rec.request.activeRecords.map((r) => `${r.id}@${r.version}`));
-    const added = [...b].filter((x) => !a.has(x));
-    const removed = [...a].filter((x) => !b.has(x));
-    const insA = p.request.instructions.map((x) => `${x.text}`).join('|');
-    const insB = rec.request.instructions.map((x) => `${x.text}`).join('|');
-    const uA = p.request.understanding.map((x) => x.text + x.basis).join('|');
-    const uB = rec.request.understanding.map((x) => x.text + x.basis).join('|');
-    const parts = [];
-    if (added.length) parts.push(`+ practices ${added.join(', ')}`);
-    if (removed.length) parts.push(`− practices ${removed.join(', ')}`);
-    if (insA !== insB) parts.push('instructions changed');
-    if (uA !== uB) parts.push('understanding changed');
-    return parts.length ? `<div class="small changed">Changed since previous request: ${esc(parts.join(' · '))}</div>` : '<div class="small muted">Same settings as the previous request.</div>';
-  };
-  const list = S.records.map((rec, i) => ({ rec, i })).reverse().map(({ rec, i }) => {
-    const open = expandedRecords.has(rec.id);
-    const contrib = rec.contributions.map((c) => `<li><b>${esc(c.type)}</b> — ${esc(short(c.reason, 200)) || '<span class="muted">no reason</span>'}
-        <div class="small">cited: ${c.cited.length ? c.cited.map(esc).join(', ') : '<span class="muted">none</span>'}${c.suppressedCitations.length ? ` · <span class="warn">suppressed: ${c.suppressedCitations.map(esc).join(', ')}</span>` : ''}</div>
-        <div class="small muted">outcome: ${esc(c.contributionId && S.contributions[c.contributionId] ? outcomeOf(S.contributions[c.contributionId], c) : c.outcome)}</div></li>`).join('');
-    const events = rec.events.map((e) => `<li class="small"><span class="muted">${time(e.time)}</span> <b>${esc(e.type)}</b>${e.reason ? ` — ${esc(e.reason)}` : ''}${e.before != null || e.after != null ? `<div class="diff small">${e.before != null ? `<div class="del">${esc(short(e.before, 300))}</div>` : ''}${e.after != null ? `<div class="ins">${esc(short(e.after, 300))}</div>` : ''}</div>` : ''}${e.ids ? ` ${esc(e.ids.join(', '))}` : ''}</li>`).join('');
-    return `<div class="entry record ${rec.id === focusRecordId ? 'focus' : ''}" id="rec-${rec.id}">
-      <div class="row space"><b>Turn ${i + 1}</b><span class="small">${time(rec.time)} · ${rec.mode === 'mock' ? '<span class="warn">MOCK</span>' : esc(rec.servedModels.join(', ') || rec.requestedModel)} · <span class="status s-${rec.status}">${esc(rec.status)}</span></span></div>
-      <div class="small">“${esc(short(rec.request.message, 120))}”${rec.request.selection ? ` <span class="muted">on “${esc(short(rec.request.selection.text, 60))}”</span>` : ''}</div>
-      ${diffCfg(rec, i)}
-      ${rec.error ? `<div class="warn small">${esc(rec.error)}</div>` : ''}
-      <button class="link" data-rec-toggle="${rec.id}">${open ? 'Hide details' : 'Supplied · Invoked · Observed'}</button>
-      ${open ? `<div class="rec-details">
-        <h4>Supplied</h4>
-        <div class="small">Policy <code>${esc(rec.request.policyVersion)}</code> · doc revision ${rec.request.docRevision} · requested model <code>${esc(rec.requestedModel)}</code>${rec.servedModels.length ? ` · served by <code>${esc(rec.servedModels.join(', '))}</code>` : ''}${rec.response?.durationMs ? ` · ${(rec.response.durationMs / 1000).toFixed(1)}s` : ''}</div>
-        <div class="small"><span class="k">Instructions</span> ${rec.request.instructions.length ? rec.request.instructions.map((x) => `“${esc(x.text)}” v${x.version}`).join('; ') : '<span class="muted">none</span>'}</div>
-        <div class="small"><span class="k">Practices (${rec.request.activeRecords.length})</span> <span class="muted">${rec.request.activeRecords.map((r) => `${esc(r.id)}@v${r.version}`).join(', ')}</span></div>
-        <div class="small"><span class="k">Understanding</span> ${rec.request.understanding.length ? rec.request.understanding.map((u) => `${esc(u.text)} (${u.basis})`).join('; ') : '<span class="muted">none</span>'}</div>
-        <details class="small"><summary>Full request (system prompt + user prompt)</summary><pre>${esc(rec.request.systemPrompt)}\n\n────────\n\n${esc(rec.request.userPrompt)}</pre></details>
-        <h4>Invoked</h4><ol class="small">${contrib || '<li class="muted">No contributions</li>'}</ol>
-        ${rec.response?.raw ? `<details class="small"><summary>Raw reply</summary><pre>${esc(JSON.stringify(rec.response.raw, null, 2))}</pre></details>` : ''}
-        <h4>Observed</h4><ul>${events || '<li class="small muted">No application events yet (nothing was proposed, or no decision made).</li>'}</ul>
-      </div>` : ''}
+// ---- How it helps
+const SUGGESTED = [
+  'Ask me for a counterexample when I overgeneralise.',
+  'Never rewrite my sentences unless I ask; ask me a question instead.',
+  'Point out clichés and stock phrases.',
+  'Keep remarks to one short line.',
+  'Show me a competing explanation before offering a rewrite.',
+  'Treat this as a first draft: care about ideas, not polish.',
+];
+function renderHelps() {
+  const dials = S.meta.dials;
+  const pend = Object.values(S.policySuggestions).filter((p) => p.status === 'pending');
+  const mine = S.instructions.filter((i) => i.origin !== 'dial');
+  const has = new Set(S.instructions.map((i) => i.text.trim().toLowerCase()));
+  const dialRow = ([key, d]) => {
+    const cur = S.instructions.find((i) => i.dial === key);
+    const level = cur?.level || d.levels.find(([, , t]) => !t)[0];
+    const sends = d.levels.find(([k]) => k === level)[2];
+    return `<div class="dial">
+      <div class="dial-label">${esc(d.label)}</div>
+      <div class="seg" role="radiogroup" aria-label="${esc(d.label)}">${d.levels.map(([k, label]) => `<button role="radio" aria-checked="${k === level}" class="${k === level ? 'on' : ''}" data-dial="${key}|${k}">${esc(label)}</button>`).join('')}</div>
+      <div class="dial-sends">${sends ? `Sends: “${esc(sends)}”` : 'Default behaviour'}</div>
     </div>`;
+  };
+  return `
+    ${pend.length ? `<section class="pp-section suggest">
+      <h3>The Partner suggests</h3>
+      ${pend.map((p) => editing.policy === p.id
+        ? `<div class="card"><textarea class="pp-input" data-pol-text="${p.id}" rows="2">${esc(p.text)}</textarea><div class="row"><button class="btn accept" data-pol-save="${p.id}">Use this</button><button class="link" data-pol-cancel>Cancel</button></div></div>`
+        : `<div class="card suggestion"><div class="card-text">“${esc(p.text)}”</div>${p.reason ? `<div class="card-sub">${esc(p.reason)}</div>` : ''}
+          <div class="row"><button class="btn accept" data-policy="${p.id}|approve">Use it</button><button class="btn" data-pol-edit="${p.id}">Edit first</button><button class="link muted" data-policy="${p.id}|decline">No thanks</button></div></div>`).join('')}
+    </section>` : ''}
+    <section class="pp-section">
+      <h3>Style</h3>
+      <p class="pp-help">Each dial becomes a plain-language instruction the Partner follows on its very next read.</p>
+      <div class="dials">${Object.entries(dials).map(dialRow).join('')}</div>
+    </section>
+    <section class="pp-section">
+      <h3>Your instructions</h3>
+      ${mine.map((i) => editing.instruction === i.id
+        ? `<div class="card"><textarea class="pp-input" data-i-text="${i.id}" rows="2">${esc(i.text)}</textarea><div class="row"><button class="btn accept" data-i-save="${i.id}">Save</button><button class="link" data-i-cancel>Cancel</button></div></div>`
+        : `<div class="card instr ${i.active ? '' : 'off'}">
+            <label class="switch-ui" title="${i.active ? 'On' : 'Off'}"><input type="checkbox" data-i-toggle="${i.id}" ${i.active ? 'checked' : ''}><span></span></label>
+            <div class="card-text editable" data-i-edit="${i.id}" title="Click to edit">${esc(i.text)}</div>
+            ${i.origin === 'partner_approved' ? '<span class="pill-tag">suggested by Partner</span>' : ''}
+            <button class="icon-btn" data-i-del="${i.id}" title="Remove">×</button>
+          </div>`).join('') || '<div class="empty-card">No instructions yet. Add one, or pick a suggestion below.</div>'}
+      <form class="add-row" id="i-form"><input class="pp-input" id="i-new" placeholder="Tell the Partner how to help, in your own words…" autocomplete="off"><button class="btn accept" id="i-add">Add</button></form>
+      <div class="quick">${SUGGESTED.filter((t) => !has.has(t.toLowerCase())).map((t) => `<button class="quick-chip" data-quick="${esc(t)}">+ ${esc(t)}</button>`).join('')}</div>
+    </section>`;
+}
+
+// ---- What it knows
+const CATS = [['undertaking', 'The piece', 'What you are trying to find out or say'], ['person', 'You', 'What you know and how you like to work'], ['work', 'The draft', 'Choices and open questions in the writing'], ['relationship', 'Working together', 'Help you welcomed, rejected or corrected']];
+function renderKnows() {
+  const active = S.understanding.filter((u) => u.status === 'active');
+  const turnIndex = Object.fromEntries(S.conversation.filter((m) => m.role === 'writer').map((m) => [m.turnId, m.text]));
+  const card = (u) => editing.understanding === u.id
+    ? `<div class="card"><textarea class="pp-input" data-u-text="${u.id}" rows="2">${esc(u.text)}</textarea>
+        <div class="row"><select class="pp-select" data-u-cat="${u.id}">${CATS.map(([c, l]) => `<option value="${c}" ${c === u.category ? 'selected' : ''}>${l}</option>`).join('')}</select>
+        <button class="btn accept" data-u-save="${u.id}">Save correction</button><button class="link" data-u-cancel>Cancel</button></div></div>`
+    : `<div class="card know">
+        <span class="basis-tag ${u.basis}">${u.basis === 'inferred' ? 'Guess' : 'You said'}</span>
+        <div class="card-text editable" data-u-edit="${u.id}" title="Click to correct">${esc(u.text)}</div>
+        <button class="icon-btn" data-u-remove="${u.id}" title="Forget this">×</button>
+        ${u.source.turnId && turnIndex[u.source.turnId] ? `<div class="card-sub">from “${esc(short(turnIndex[u.source.turnId], 50))}”</div>` : ''}
+      </div>`;
+  return `<p class="pp-help">What the Partner believes about you and the work. Guesses are marked. Click any line to correct it, and the next request uses your version.</p>
+    ${CATS.map(([c, label, sub]) => {
+      const items = active.filter((u) => u.category === c);
+      return `<section class="pp-section"><h3>${label} <span class="h-sub">${sub}</span></h3>${items.map(card).join('') || '<div class="empty-card small">Nothing yet. It learns as you work.</div>'}</section>`;
+    }).join('')}
+    <form class="add-row" id="u-form"><select class="pp-select" id="u-new-cat">${CATS.map(([c, l]) => `<option value="${c}">${l}</option>`).join('')}</select><input class="pp-input" id="u-new-text" placeholder="Tell it something it should know…" autocomplete="off"><button class="btn accept">Add</button></form>`;
+}
+
+// ---- Craft
+function renderCraft() {
+  const infl = S.meta.influences;
+  const q = craftQuery.trim().toLowerCase();
+  const match = (r) => !q || [r.title, r.principle, r.notice, r.try].join(' ').toLowerCase().includes(q);
+  const groups = [...infl.map((i) => ({ ...i, records: S.library.filter((r) => r.influence === i.id) })), { id: 'personal', name: 'Your own practices', source: null, records: S.library.filter((r) => r.influence === 'personal') }]
+    .filter((g) => g.records.length);
+  const active = S.library.filter((r) => r.active).length;
+  const initials = (n) => n.split(/\s+/).map((w) => w[0]).filter((c) => /[A-Z]/i.test(c)).slice(0, 2).join('').toUpperCase();
+  const practice = (r) => editing.record === r.id
+    ? `<div class="practice-edit">
+        ${[['title', 'Name'], ['principle', 'The idea'], ['notice', 'What to notice'], ['try', 'What to try'], ['conditions', 'When not to']].map(([k, label]) => `<label class="field"><span>${label}</span><textarea class="pp-input" data-r-field="${k}" rows="${k === 'title' ? 1 : 2}">${esc(r[k])}</textarea></label>`).join('')}
+        <div class="row"><button class="btn accept" data-r-save="${r.id}">Save my version</button><button class="link" data-r-cancel>Cancel</button><span class="muted small">The original source stays attached.</span></div>
+      </div>`
+    : `<div class="practice ${r.active ? '' : 'off'}">
+        <label class="switch-ui"><input type="checkbox" data-r-toggle="${r.id}" ${r.active ? 'checked' : ''}><span></span></label>
+        <div class="practice-body">
+          <div class="practice-title">${esc(r.title)}${r.adaptedByWriter ? '<span class="pill-tag">your version</span>' : ''}</div>
+          <div class="practice-text">${esc(r.notice ? `${r.notice} ${r.try && r.try !== r.principle ? '→ ' + r.try : ''}` : r.try || r.principle)}</div>
+          <div class="practice-foot">${(r.sources || []).map((s) => `<a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.label.split('—')[0].trim())} ↗</a>`).join(' ')}<button class="link" data-r-edit="${r.id}">Adapt</button><span class="tech" title="Record id and version, as sent to the model">${esc(r.id)} · v${r.version}</span></div>
+        </div>
+      </div>`;
+  return `<p class="pp-help">What the Partner notices and tries comes from these practices. Switch them on and off, or adapt one in your own words. <b>${active}</b> are on.</p>
+    <input class="pp-input search" id="craft-q" placeholder="Search practices…" value="${esc(craftQuery)}" autocomplete="off">
+    ${groups.map((g) => {
+      const rs = g.records.filter(match);
+      if (!rs.length) return '';
+      const on = g.records.filter((r) => r.active).length;
+      const open = q || openInfluences.has(g.id);
+      return `<div class="influence ${open ? 'open' : ''}">
+        <div class="inf-head" data-inf="${g.id}">
+          <div class="inf-avatar">${g.id === 'personal' ? '★' : g.id === 'inf-studio' ? '✦' : initials(g.name)}</div>
+          <div class="inf-name">${esc(g.name)}${g.source ? ` <a href="${esc(g.source.url)}" target="_blank" rel="noopener" class="inf-src" title="${esc(g.source.label)}">source ↗</a>` : ''}<div class="inf-count">${on} of ${g.records.length} on</div></div>
+          <label class="switch-ui" title="All on/off"><input type="checkbox" data-inf-all="${g.id}" ${on === g.records.length ? 'checked' : ''}><span class="${on && on < g.records.length ? 'some' : ''}"></span></label>
+          <span class="chev">${open ? '▾' : '▸'}</span>
+        </div>
+        ${open ? `<div class="inf-body">${rs.map(practice).join('')}</div>` : ''}
+      </div>`;
+    }).join('')}
+    <section class="pp-section">
+      <h3>Add your own practice</h3>
+      <form id="r-form" class="stack">
+        <input class="pp-input" id="r-new-title" placeholder="Name it — e.g. “Find the strongest objection”" autocomplete="off">
+        <textarea class="pp-input" id="r-new-principle" rows="2" placeholder="What should the Partner notice or try?"></textarea>
+        <div class="row"><button class="btn accept">Add practice</button></div>
+      </form>
+    </section>`;
+}
+
+// ---- References
+function renderReferences() {
+  const roles = [['material', 'Material', 'Content for your writing'], ['guidance', 'Guidance', 'Shapes how the Partner helps'], ['both', 'Both', '']];
+  return `<p class="pp-help">Sources for this piece. A reference only changes how the Partner behaves if you set it to <b>Guidance</b>.</p>
+    ${S.references.map((r) => `<div class="card ref">
+      <div class="ref-head"><div class="ref-icon">❝</div><div class="ref-title">${esc(r.title)}${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.url.replace(/^https?:\/\//, '').slice(0, 48))} ↗</a>` : ''}</div><button class="icon-btn" data-ref-del="${r.id}" title="Remove">×</button></div>
+      ${r.description ? `<div class="card-sub">${esc(r.description)}</div>` : ''}
+      <div class="seg small">${roles.map(([k, label]) => `<button class="${r.role === k ? 'on' : ''}" data-ref-role="${r.id}|${k}" title="${esc(roles.find((x) => x[0] === k)[2])}">${label}</button>`).join('')}</div>
+    </div>`).join('') || '<div class="empty-card">No references yet.</div>'}
+    <section class="pp-section">
+      <h3>Add a reference</h3>
+      <form id="ref-form" class="stack">
+        <input class="pp-input" id="ref-title" placeholder="Title" autocomplete="off">
+        <input class="pp-input" id="ref-url" placeholder="Link (optional)" autocomplete="off">
+        <textarea class="pp-input" id="ref-desc" rows="2" placeholder="What is it, and why does it matter here?"></textarea>
+        <textarea class="pp-input" id="ref-text" rows="3" placeholder="Paste text from it (optional)"></textarea>
+        <div class="row"><div class="seg small" id="ref-role">${roles.map(([k, label], i) => `<button type="button" class="${i === 0 ? 'on' : ''}" data-new-role="${k}">${label}</button>`).join('')}</div><button class="btn accept">Add reference</button></div>
+      </form>
+    </section>`;
+}
+
+// ---- Activity
+function renderActivity() {
+  const icon = (o) => (/accept/.test(o) ? '✓' : /reject|dismiss/.test(o) ? '✕' : /undone/.test(o) ? '↺' : /waiting|pending|awaiting/i.test(o) ? '…' : /stale|blocked|invalid|not placed/i.test(o) ? '!' : '•');
+  const diff = (rec, i) => {
+    const p = S.records[i - 1];
+    if (!p) return '';
+    const a = new Map(p.request.activeRecords.map((r) => [r.id, r])), b = new Map(rec.request.activeRecords.map((r) => [r.id, r]));
+    const title = (id) => S.library.find((x) => x.id === id)?.title || id;
+    const chips = [];
+    for (const [id] of b) if (!a.has(id)) chips.push(`<span class="chg add">+ ${esc(title(id))}</span>`);
+    for (const [id] of a) if (!b.has(id)) chips.push(`<span class="chg rem">− ${esc(title(id))}</span>`);
+    const ia = new Set(p.request.instructions.map((x) => x.text)), ib = new Set(rec.request.instructions.map((x) => x.text));
+    for (const t of ib) if (!ia.has(t)) chips.push(`<span class="chg add">+ “${esc(short(t, 48))}”</span>`);
+    for (const t of ia) if (!ib.has(t)) chips.push(`<span class="chg rem">− “${esc(short(t, 48))}”</span>`);
+    if (p.request.understanding.map((u) => u.text + u.basis).join() !== rec.request.understanding.map((u) => u.text + u.basis).join()) chips.push('<span class="chg">understanding updated</span>');
+    return chips.length ? `<div class="chgs"><span class="chg-label">Changed since last turn</span>${chips.join('')}</div>` : '';
+  };
+  const items = S.records.map((rec, i) => ({ rec, i })).reverse().map(({ rec, i }) => {
+    const open = expandedRecords.has(rec.id);
+    const contribs = rec.contributions.map((c) => {
+      const out = c.contributionId && S.contributions[c.contributionId] ? outcomeOf(S.contributions[c.contributionId], c) : c.outcome;
+      const lib = c.cited.map((id) => S.library.find((x) => x.id === id)?.title || id);
+      return `<li><span class="o-icon">${icon(out)}</span><div><b>${esc({ message: 'Said', options: 'Offered alternatives', proposal: 'Proposed an edit', observation: 'Noted', understanding_update: 'Learned', policy_update: 'Suggested an instruction' }[c.type] || c.type)}</b> <span class="muted">— ${esc(out)}</span>
+        ${lib.length ? `<div class="cites">${lib.map((t) => `<span class="cite">${esc(t)}</span>`).join('')}</div>` : ''}
+        ${c.suppressedCitations.length ? `<div class="warn small">Ignored a citation to something it wasn’t given: ${c.suppressedCitations.map(esc).join(', ')}</div>` : ''}</div></li>`;
+    }).join('');
+    return `<div class="tl-item ${rec.id === focusRecordId ? 'focus' : ''}" id="rec-${rec.id}">
+      <div class="tl-dot ${rec.status}"></div>
+      <div class="tl-body">
+        <div class="tl-head"><span class="tl-ask">“${esc(short(rec.request.message, 90))}”</span><span class="tl-time">${time(rec.time)}</span></div>
+        ${rec.request.selection ? `<div class="tl-sel">on “${esc(short(rec.request.selection.text, 70))}”</div>` : ''}
+        ${diff(rec, i)}
+        ${rec.error ? `<div class="warn small">${esc(rec.error)}</div>` : `<ul class="tl-out">${contribs}</ul>`}
+        <div class="tl-foot"><span class="model-chip">${esc(rec.mode === 'mock' ? 'MOCK' : rec.servedModels.join(', ') || rec.requestedModel)}</span><span>${rec.request.activeRecords.length} practices · ${rec.request.instructions.length} instructions available</span>${rec.response?.durationMs ? `<span>${(rec.response.durationMs / 1000).toFixed(1)}s</span>` : ''}
+          <button class="link" data-rec-toggle="${rec.id}">${open ? 'Hide request' : 'Show exact request'}</button></div>
+        ${open ? `<pre class="raw">${esc(rec.request.systemPrompt)}\n\n────────\n\n${esc(rec.request.userPrompt)}</pre>` : ''}
+      </div></div>`;
   }).join('');
-  return `${nextBox}<h3>Records</h3>${list || '<div class="muted small">No turns yet.</div>'}`;
+  return `<p class="pp-help">Every time you asked: what the Partner had available, what it did and cited, and what happened to your writing. Live reads: ${S.liveReads || 0} so far.</p>
+    <div class="timeline">${items || '<div class="empty-card">Nothing yet. Press ⌘K to ask the Partner something.</div>'}</div>`;
 }
 
 function bindInspector(root) {
-  const on = (sel, ev, fn) => root.querySelectorAll(sel).forEach((el) => el.addEventListener(ev, fn));
-  // understanding
-  on('[data-u-edit]', 'click', (e) => { editing.understanding = e.target.dataset.uEdit; renderInspector(); });
-  on('[data-u-cancel]', 'click', () => { editing.understanding = null; renderInspector(); });
-  on('[data-u-save]', 'click', (e) => { const id = e.target.dataset.uSave; const text = $(`[data-u-text="${id}"]`, root).value; const category = $(`[data-u-cat="${id}"]`, root).value; editing.understanding = null; act('PATCH', `/api/understanding/${id}`, { text, category }); });
-  on('[data-u-remove]', 'click', (e) => act('DELETE', `/api/understanding/${e.target.dataset.uRemove}`));
-  on('#u-add', 'click', () => { const text = $('#u-new-text', root).value.trim(); if (text) act('POST', '/api/understanding', { text, category: $('#u-new-cat', root).value }); });
-  // instructions
-  on('#i-add', 'click', () => { const text = $('#i-new', root).value.trim(); if (text) act('POST', '/api/instructions', { text }); });
-  on('[data-i-toggle]', 'change', (e) => act('PATCH', `/api/instructions/${e.target.dataset.iToggle}`, { active: e.target.checked }));
-  on('[data-i-edit]', 'click', (e) => { editing.instruction = e.target.dataset.iEdit; renderInspector(); });
+  const on = (sel, ev, fn) => root.querySelectorAll(sel).forEach((el) => el.addEventListener(ev, (e) => fn(el, e)));
+  // dials & instructions
+  on('[data-dial]', 'click', (b) => { const [dial, level] = b.dataset.dial.split('|'); steer('POST', '/api/dials', { dial, level }, `${S.meta.dials[dial].label}: ${b.textContent}`); });
+  on('#i-form', 'submit', (f, e) => { e.preventDefault(); const t = $('#i-new', root).value.trim(); if (t) steer('POST', '/api/instructions', { text: t }, 'Instruction added — watch the next read'); });
+  on('[data-quick]', 'click', (b) => steer('POST', '/api/instructions', { text: b.dataset.quick }, 'Instruction added — watch the next read'));
+  on('[data-i-toggle]', 'change', (c) => steer('PATCH', `/api/instructions/${c.dataset.iToggle}`, { active: c.checked }, c.checked ? 'Instruction on' : 'Instruction off'));
+  on('[data-i-edit]', 'click', (el) => { editing.instruction = el.dataset.iEdit; renderInspector(); $(`[data-i-text="${el.dataset.iEdit}"]`)?.focus(); });
   on('[data-i-cancel]', 'click', () => { editing.instruction = null; renderInspector(); });
-  on('[data-i-save]', 'click', (e) => { const id = e.target.dataset.iSave; editing.instruction = null; act('PATCH', `/api/instructions/${id}`, { text: $(`[data-i-text="${id}"]`, root).value }); });
-  on('[data-i-del]', 'click', (e) => act('DELETE', `/api/instructions/${e.target.dataset.iDel}`));
-  // library
-  on('[data-lib-filter]', 'click', (e) => { libFilter = e.target.dataset.libFilter; renderInspector(); });
-  on('[data-r-toggle]', 'change', (e) => act('PATCH', `/api/library/${e.target.dataset.rToggle}`, { active: e.target.checked }));
-  on('[data-r-edit]', 'click', (e) => { editing.record = e.target.dataset.rEdit; renderInspector(); });
+  on('[data-i-save]', 'click', (b) => { const id = b.dataset.iSave; const text = $(`[data-i-text="${id}"]`, root).value; editing.instruction = null; steer('PATCH', `/api/instructions/${id}`, { text }); });
+  on('[data-i-del]', 'click', (b) => steer('DELETE', `/api/instructions/${b.dataset.iDel}`, null, 'Instruction removed'));
+  on('[data-policy]', 'click', (b) => { const [id, action] = b.dataset.policy.split('|'); steer('POST', `/api/policy-suggestions/${id}`, { approve: action === 'approve' }, action === 'approve' ? 'Instruction added' : 'Declined'); });
+  on('[data-pol-edit]', 'click', (b) => { editing.policy = b.dataset.polEdit; renderInspector(); });
+  on('[data-pol-cancel]', 'click', () => { editing.policy = null; renderInspector(); });
+  on('[data-pol-save]', 'click', (b) => { const id = b.dataset.polSave; const text = $(`[data-pol-text="${id}"]`, root).value; editing.policy = null; steer('POST', `/api/policy-suggestions/${id}`, { approve: true, text }, 'Instruction added'); });
+  // understanding
+  on('[data-u-edit]', 'click', (el) => { editing.understanding = el.dataset.uEdit; renderInspector(); $(`[data-u-text="${el.dataset.uEdit}"]`)?.focus(); });
+  on('[data-u-cancel]', 'click', () => { editing.understanding = null; renderInspector(); });
+  on('[data-u-save]', 'click', (b) => { const id = b.dataset.uSave; const text = $(`[data-u-text="${id}"]`, root).value; const category = $(`[data-u-cat="${id}"]`, root).value; editing.understanding = null; steer('PATCH', `/api/understanding/${id}`, { text, category }, 'Corrected — the Partner will use your version'); });
+  on('[data-u-remove]', 'click', (b) => steer('DELETE', `/api/understanding/${b.dataset.uRemove}`, null, 'Forgotten'));
+  on('#u-form', 'submit', (f, e) => { e.preventDefault(); const text = $('#u-new-text', root).value.trim(); if (text) steer('POST', '/api/understanding', { text, category: $('#u-new-cat', root).value }, 'Added'); });
+  // craft
+  on('#craft-q', 'input', (i) => { craftQuery = i.value; const pos = i.selectionStart; renderInspector(); const n = $('#craft-q'); n.focus(); n.setSelectionRange(pos, pos); });
+  on('[data-inf]', 'click', (h, e) => { if (e.target.closest('input,label,a')) return; const id = h.dataset.inf; openInfluences.has(id) ? openInfluences.delete(id) : openInfluences.add(id); renderInspector(); });
+  on('[data-inf-all]', 'change', (c) => { const ids = S.library.filter((r) => r.influence === c.dataset.infAll).map((r) => r.id); steer('POST', '/api/library/bulk', { ids, active: c.checked }, c.checked ? 'All on' : 'All off'); });
+  on('[data-r-toggle]', 'change', (c) => { const r = S.library.find((x) => x.id === c.dataset.rToggle); steer('PATCH', `/api/library/${c.dataset.rToggle}`, { active: c.checked }, `${c.checked ? 'On' : 'Off'}: ${r?.title}`); });
+  on('[data-r-edit]', 'click', (b) => { editing.record = b.dataset.rEdit; renderInspector(); });
   on('[data-r-cancel]', 'click', () => { editing.record = null; renderInspector(); });
-  on('[data-r-save]', 'click', (e) => {
-    const id = e.target.dataset.rSave;
-    const box = e.target.closest('.entry');
+  on('[data-r-save]', 'click', (b) => {
+    const box = b.closest('.practice-edit');
     const fields = Object.fromEntries([...box.querySelectorAll('[data-r-field]')].map((t) => [t.dataset.rField, t.value]));
     editing.record = null;
-    act('PATCH', `/api/library/${id}`, fields);
+    steer('PATCH', `/api/library/${b.dataset.rSave}`, fields, 'Saved your version of this practice');
   });
-  on('#r-add', 'click', () => act('POST', '/api/library', { title: $('#r-new-title', root).value, principle: $('#r-new-principle', root).value, conditions: $('#r-new-conditions', root).value }));
+  on('#r-form', 'submit', (f, e) => { e.preventDefault(); const title = $('#r-new-title', root).value.trim(); const principle = $('#r-new-principle', root).value.trim(); if (title && principle) { openInfluences.add('personal'); steer('POST', '/api/library', { title, principle }, 'Practice added and switched on'); } });
   // references
-  on('#ref-add', 'click', () => act('POST', '/api/references', { title: $('#ref-title', root).value, url: $('#ref-url', root).value, description: $('#ref-desc', root).value, text: $('#ref-text', root).value, role: $('#ref-role', root).value }));
-  on('[data-ref-role]', 'change', (e) => act('PATCH', `/api/references/${e.target.dataset.refRole}`, { role: e.target.value }));
-  on('[data-ref-del]', 'click', (e) => act('DELETE', `/api/references/${e.target.dataset.refDel}`));
-  // records
-  on('[data-rec-toggle]', 'click', (e) => { const id = e.target.dataset.recToggle; expandedRecords.has(id) ? expandedRecords.delete(id) : expandedRecords.add(id); renderInspector(); });
+  on('[data-new-role]', 'click', (b) => { b.parentElement.querySelectorAll('button').forEach((x) => x.classList.toggle('on', x === b)); });
+  on('#ref-form', 'submit', (f, e) => {
+    e.preventDefault();
+    const role = $('#ref-role .on', root)?.dataset.newRole || 'material';
+    const title = $('#ref-title', root).value.trim();
+    if (title) steer('POST', '/api/references', { title, url: $('#ref-url', root).value, description: $('#ref-desc', root).value, text: $('#ref-text', root).value, role }, 'Reference added');
+  });
+  on('[data-ref-role]', 'click', (b) => { const [id, role] = b.dataset.refRole.split('|'); steer('PATCH', `/api/references/${id}`, { role }, role === 'material' ? 'Material only — it won’t change how the Partner helps' : 'Now shapes how the Partner helps'); });
+  on('[data-ref-del]', 'click', (b) => steer('DELETE', `/api/references/${b.dataset.refDel}`, null, 'Reference removed'));
+  // activity
+  on('[data-rec-toggle]', 'click', (b) => { const id = b.dataset.recToggle; expandedRecords.has(id) ? expandedRecords.delete(id) : expandedRecords.add(id); renderInspector(); });
 }
 
 // ---------------------------------------------------------------- Live reading

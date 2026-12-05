@@ -23,8 +23,9 @@
       <div id="doc" class="doc" aria-label="Writing"></div>
       <div id="end-threads" class="below end"></div>
       <div id="empty-hint" class="empty-hint">
-        Write a thought, paste notes or a draft. Select any words and press <kbd>⌘K</kbd> to think about them with the Partner —
-        or press <kbd>⌘K</kbd> with nothing selected to talk about the whole piece.
+        <div class="eh-row"><div class="eh-ico">✎</div><div><b>Just write.</b> <span>A question, some notes, a draft. The Partner reads along and marks what matters.</span></div></div>
+        <div class="eh-row"><div class="eh-ico">⌘K</div><div><b>Select words and press ⌘K</b> <span>to think about them together. Replies appear right where you're working.</span></div></div>
+        <div class="eh-row"><div class="eh-ico">✦</div><div><b>My Partner</b> <span>(top right) to change how it helps. You'll see the difference straight away.</span></div></div>
       </div>
     </article>
 
@@ -55,18 +56,11 @@
     </div>
   </form>
 
-  <aside id="inspector" class="inspector hidden" aria-label="My Partner inspector">
+  <aside id="inspector" class="inspector hidden" aria-label="My Partner">
     <div class="inspector-head">
-      <h2>My Partner</h2>
-      <button id="close-inspector" class="tbtn" aria-label="Close">Close</button>
+      <button id="close-inspector" class="tbtn close-x" aria-label="Close">×</button>
+      <div id="inspector-head-body"></div>
     </div>
-    <nav class="tabs" role="tablist">
-      <button role="tab" data-tab="understanding" class="tab active">Understanding</button>
-      <button role="tab" data-tab="instructions" class="tab">Instructions</button>
-      <button role="tab" data-tab="library" class="tab">Influences &amp; practices</button>
-      <button role="tab" data-tab="references" class="tab">References</button>
-      <button role="tab" data-tab="records" class="tab">Records</button>
-    </nav>
     <div id="inspector-body" class="inspector-body"></div>
     <div class="inspector-foot"><button id="reset-btn" class="link danger">Start a new session</button></div>
   </aside>

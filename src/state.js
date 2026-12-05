@@ -9,6 +9,31 @@ import { defaultLibrary } from './library.js';
 
 export const POLICY_VERSION = 'collab-policy@1';
 
+// Dials: friendly controls that write plain-language instructions the writer can read.
+// The middle level of each dial is the default policy and sends no instruction.
+export const DIALS = {
+  challenge: { label: 'Challenge', levels: [
+    ['gentle', 'Gentle', 'Be gentle: challenge only when something clearly does not hold, and say what works first.'],
+    ['balanced', 'Balanced', null],
+    ['hard', 'Push hard', 'Push hard: challenge weak claims every time, offer the strongest counterexample, and do not soften it.'],
+  ] },
+  initiative: { label: 'Initiative', levels: [
+    ['wait', 'Wait to be asked', 'Wait to be asked: never draft or propose changes unless I ask; questions and marks only.'],
+    ['suggest', 'Suggest', null],
+    ['draft', 'Draft freely', 'Take initiative: when a rough version would help me think, put a draft on the page as a proposal.'],
+  ] },
+  teaching: { label: 'Teaching', levels: [
+    ['do', 'Just do it', 'Just do it: when I ask for a change, make it without explaining the technique.'],
+    ['explain', 'When useful', null],
+    ['teach', 'Teach me', 'Teach me: name the technique behind a suggestion and show me how to try it myself.'],
+  ] },
+  marks: { label: 'Live marks', levels: [
+    ['fewer', 'Fewer', 'When reading along, mark at most one thing per paragraph, and only something important.'],
+    ['normal', 'Normal', null],
+    ['more', 'More', 'When reading along, mark up to two things per paragraph, including smaller craft points.'],
+  ] },
+};
+
 export const uid = (prefix) => `${prefix}_${crypto.randomBytes(5).toString('hex')}`;
 const now = () => new Date().toISOString();
 const clone = (x) => JSON.parse(JSON.stringify(x));
@@ -351,6 +376,28 @@ export class Store {
     if (typeof active === 'boolean') ins.active = active;
     this.save();
     return ins;
+  }
+
+  setDial(dial, level) {
+    const d = DIALS[dial];
+    const lv = d?.levels.find(([k]) => k === level);
+    if (!lv) throw new StudioError('Unknown setting.', 'invalid', 400);
+    const existing = this.s.instructions.find((i) => i.dial === dial);
+    if (!lv[2]) {
+      if (existing) this.s.instructions = this.s.instructions.filter((i) => i !== existing);
+    } else if (existing) {
+      if (existing.text !== lv[2]) { existing.text = lv[2]; existing.version += 1; }
+      existing.level = level;
+      existing.active = true;
+    } else {
+      this.s.instructions.push({ id: uid('ins'), text: lv[2], origin: 'dial', dial, level, version: 1, active: true, createdAt: now() });
+    }
+    this.save();
+  }
+
+  setRecordsActive(ids, active) {
+    for (const r of this.s.library) if (ids.includes(r.id)) r.active = !!active;
+    this.save();
   }
 
   deleteInstruction(id) {

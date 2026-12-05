@@ -5,7 +5,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Store, StudioError, POLICY_VERSION } from './src/state.js';
+import { Store, StudioError, POLICY_VERSION, DIALS } from './src/state.js';
 import { runTurn } from './src/harness.js';
 import { LivePool, liveSystemPrompt, liveUserMessage, validateLive, partialNotes } from './src/live.js';
 import { INFLUENCES } from './src/library.js';
@@ -87,7 +87,7 @@ function state() {
   return {
     ...rest,
     liveReads: liveLog.length,
-    meta: { live: !!live, liveModel: live ? LIVE_MODEL : null, mode: MODE, model: MODEL || 'claude CLI default', effort: EFFORT || 'default', policyVersion: POLICY_VERSION, turnInFlight, influences: INFLUENCES },
+    meta: { dials: DIALS, live: !!live, liveModel: live ? LIVE_MODEL : null, mode: MODE, model: MODEL || 'claude CLI default', effort: EFFORT || 'default', policyVersion: POLICY_VERSION, turnInFlight, influences: INFLUENCES },
     nextRequest: store.configSnapshot(),
   };
 }
@@ -149,6 +149,8 @@ const routes = [
   ['DELETE', /^\/api\/instructions\/([^/]+)$/, (b, [id]) => { store.deleteInstruction(id); return state(); }],
   ['POST', /^\/api\/policy-suggestions\/([^/]+)$/, (b, [id]) => { store.decidePolicySuggestion(id, !!b.approve, b.text); return state(); }],
 
+  ['POST', /^\/api\/dials$/, (b) => { store.setDial(b.dial, b.level); return state(); }],
+  ['POST', /^\/api\/library\/bulk$/, (b) => { store.setRecordsActive(Array.isArray(b.ids) ? b.ids : [], !!b.active); return state(); }],
   ['POST', /^\/api\/library$/, (b) => { store.addPersonalRecord(b); return state(); }],
   ['PATCH', /^\/api\/library\/([^/]+)$/, (b, [id]) => {
     if (typeof b.active === 'boolean') store.setRecordActive(id, b.active);
@@ -187,7 +189,7 @@ const server = http.createServer(async (req, res) => {
         if (!m) continue;
         const body = req.method === 'GET' ? {} : await readBody(req);
         const out = await handler(body, m.slice(1).map(decodeURIComponent));
-        if (req.method !== 'GET' && /^\/api\/(instructions|library|references|policy-suggestions|understanding|reset)/.test(url.pathname)) warmLive();
+        if (req.method !== 'GET' && /^\/api\/(instructions|dials|library|references|policy-suggestions|understanding|reset)/.test(url.pathname)) warmLive();
         return send(res, 200, out);
       }
       return send(res, 404, { error: 'Not found' });
