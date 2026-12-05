@@ -57,7 +57,7 @@ const routes = [
     turnInFlight = true;
     try {
       if (Array.isArray(b.passages)) store.syncDocument(b.passages); // flush the writer's latest words first
-      const result = await runTurn(store, { message: b.message, selection: b.selection }, { mode: MODE, model: MODEL, effort: EFFORT });
+      const result = await runTurn(store, { message: b.message, selection: b.selection, threadId: b.threadId }, { mode: MODE, model: MODEL, effort: EFFORT });
       return { ...state(), turn: result };
     } finally {
       turnInFlight = false;
@@ -88,6 +88,9 @@ const routes = [
     store.save();
     return state();
   }],
+
+  ['PATCH', /^\/api\/threads\/([^/]+)$/, (b, [id]) => { store.setThread(id, b); return state(); }],
+  ['POST', /^\/api\/contributions\/([^/]+)\/dismiss$/, (b, [id]) => { store.dismissContribution(id); return state(); }],
 
   ['POST', /^\/api\/understanding$/, (b) => { store.addUnderstanding({ category: b.category || 'work', text: b.text, basis: 'stated', turnId: null, by: 'writer' }); return state(); }],
   ['PATCH', /^\/api\/understanding\/([^/]+)$/, (b, [id]) => { store.correctUnderstanding(id, b); return state(); }],

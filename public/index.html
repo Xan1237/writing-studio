@@ -8,61 +8,67 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">Writing Studio <span class="muted">· Shreni Demo 01</span></div>
+    <div class="brand">Writing Studio</div>
     <div class="topbar-right">
-      <span id="mode-badge" class="badge"></span>
-      <button id="copy-btn" class="ghost" title="Copy the current writing">Copy</button>
-      <button id="partner-btn" class="primary-outline" aria-expanded="false" aria-controls="inspector">My Partner</button>
-      <button id="reset-btn" class="ghost danger" title="Start a new session">New session</button>
+      <span id="status" class="status-dot"></span>
+      <button id="copy-btn" class="tbtn">Copy</button>
+      <button id="partner-btn" class="tbtn strong" aria-expanded="false" aria-controls="inspector">My Partner</button>
     </div>
   </header>
 
-  <main class="layout">
-    <section class="canvas-col" aria-label="Writing canvas">
-      <div class="canvas-hint muted" id="canvas-hint">Start with an idea, notes, a draft or what you need to write. Press Enter for a new paragraph; select text to ask about it.</div>
-      <div id="canvas" class="canvas"></div>
-    </section>
-
-    <section class="partner-col" aria-label="Partner conversation">
-      <div class="partner-head">
-        <h2>Partner</h2>
+  <main id="page" class="page">
+    <article class="doc-wrap">
+      <div id="start-ghosts" class="below"></div>
+      <div id="doc" class="doc" aria-label="Writing"></div>
+      <div id="end-threads" class="below end"></div>
+      <div id="empty-hint" class="empty-hint">
+        Write a thought, paste notes or a draft. Select any words and press <kbd>⌘K</kbd> to think about them with the Partner —
+        or press <kbd>⌘K</kbd> with nothing selected to talk about the whole piece.
       </div>
-      <div id="conversation" class="conversation" aria-live="polite"></div>
-      <form id="composer" class="composer">
-        <div id="selection-chip" class="selection-chip hidden">
-          <span class="label">About your selection:</span>
-          <span id="selection-text" class="sel-text"></span>
-          <button type="button" id="clear-selection" class="link" aria-label="Clear selection">×</button>
+    </article>
+
+    <!-- Floating prompt that appears at a selection -->
+    <div id="askbar" class="askbar hidden" role="dialog" aria-label="Ask the Partner about the selection">
+      <button id="ask-hint" class="ask-hint" title="Ask the Partner about this (⌘K)">✦ Ask <span class="kbd">⌘K</span></button>
+      <form id="ask-form" class="ask-form hidden">
+        <div class="ask-quote" id="ask-quote"></div>
+        <input id="ask-input" autocomplete="off" placeholder="Ask, push back, or direct the Partner…">
+        <div class="ask-pills">
+          <button type="button" class="pill" data-q="What does this depend on?">What does this depend on?</button>
+          <button type="button" class="pill" data-q="Say this more precisely.">Say it more precisely</button>
+          <button type="button" class="pill" data-q="Show me some genuinely different directions for this.">Other directions</button>
+          <button type="button" class="pill" data-q="Push back on this — where is it weakest?">Push back</button>
         </div>
-        <div class="chips" id="quick-chips">
-          <button type="button" class="chip" data-q="What does this depend on?">What does this depend on?</button>
-          <button type="button" class="chip" data-q="Try a more precise expression.">Try a more precise expression</button>
-          <button type="button" class="chip" data-q="Offer me a few substantially different directions.">Different directions</button>
-          <button type="button" class="chip" data-q="Challenge this — what's the strongest counterexample?">Challenge this</button>
-        </div>
-        <div class="composer-row">
-          <textarea id="message" rows="3" placeholder="Think out loud, ask, or direct the Partner…" aria-label="Message to the Partner"></textarea>
-          <button id="send" class="primary" type="submit">Send</button>
-        </div>
-        <div id="thinking" class="thinking hidden">Partner is working… <span id="elapsed"></span></div>
       </form>
-    </section>
-
-    <aside id="inspector" class="inspector hidden" aria-label="My Partner inspector">
-      <div class="inspector-head">
-        <h2>My Partner</h2>
-        <button id="close-inspector" class="ghost" aria-label="Close">Close</button>
-      </div>
-      <nav class="tabs" role="tablist">
-        <button role="tab" data-tab="understanding" class="tab active">Understanding</button>
-        <button role="tab" data-tab="instructions" class="tab">Instructions</button>
-        <button role="tab" data-tab="library" class="tab">Influences &amp; practices</button>
-        <button role="tab" data-tab="references" class="tab">References</button>
-        <button role="tab" data-tab="records" class="tab">Contribution records</button>
-      </nav>
-      <div id="inspector-body" class="inspector-body"></div>
-    </aside>
+    </div>
   </main>
+
+  <!-- Whole-undertaking prompt -->
+  <form id="dock" class="dock">
+    <span class="spark">✦</span>
+    <input id="dock-input" autocomplete="off" placeholder="Talk to the Partner about the whole piece…  ⌘K">
+    <div class="dock-pills">
+      <button type="button" class="pill" data-q="What's the most interesting thing in what I have so far?">What's interesting here?</button>
+      <button type="button" class="pill" data-q="Where is this weakest right now?">Where is it weakest?</button>
+      <button type="button" class="pill" data-q="Draft a rough opening I can react to.">Draft something to react to</button>
+    </div>
+  </form>
+
+  <aside id="inspector" class="inspector hidden" aria-label="My Partner inspector">
+    <div class="inspector-head">
+      <h2>My Partner</h2>
+      <button id="close-inspector" class="tbtn" aria-label="Close">Close</button>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button role="tab" data-tab="understanding" class="tab active">Understanding</button>
+      <button role="tab" data-tab="instructions" class="tab">Instructions</button>
+      <button role="tab" data-tab="library" class="tab">Influences &amp; practices</button>
+      <button role="tab" data-tab="references" class="tab">References</button>
+      <button role="tab" data-tab="records" class="tab">Records</button>
+    </nav>
+    <div id="inspector-body" class="inspector-body"></div>
+    <div class="inspector-foot"><button id="reset-btn" class="link danger">Start a new session</button></div>
+  </aside>
 
   <div id="toast" class="toast hidden" role="status"></div>
   <script type="module" src="/app.js"></script>

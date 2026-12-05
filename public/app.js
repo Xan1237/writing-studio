@@ -1,13 +1,17 @@
-// Writing Studio front end. Plain ES modules, no build step.
+// Writing Studio front end — one writing surface with the Partner working inside it.
+// Primitives (doc 04): selection, conversation (threads beside the material), alternatives,
+// annotations (highlights on exact words), proposed edits (track changes on the page), inspector.
 
 const $ = (sel, el = document) => el.querySelector(sel);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const rid = () => 'p_' + Math.random().toString(16).slice(2, 12);
 const short = (s, n = 140) => (s && s.length > n ? s.slice(0, n) + '…' : s || '');
 const time = (iso) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const md = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>').replace(/(^|[^*])\*(?!\s)(.+?)\*(?!\*)/g, '$1<em>$2</em>').replace(/\n/g, '<br>');
 
-let S = null; // server state
-let selection = null; // {passageIds, text}
+let S = null;
+let sel = null; // stored selection {passageIds, text, start?, end?}
+let pending = null; // {threadId, anchorPassageId, message, selectionText, started}
 let syncTimer = null;
 let syncing = Promise.resolve();
 let inspectorTab = 'understanding';
@@ -22,7 +26,7 @@ async function api(method, url, body) {
   const res = await fetch(url, { method, headers: { 'content-type': 'application/json' }, body: body ? JSON.stringify(body) : undefined });
   const data = await res.json().catch(() => ({ error: 'Bad response from server' }));
   if (!res.ok) {
-    if (data.state) applyState(data.state, { canvas: true });
+    if (data.state) applyState(data.state, { doc: true });
     const err = new Error(data.error || `HTTP ${res.status}`);
     err.code = data.code;
     throw err;
@@ -30,254 +34,468 @@ async function api(method, url, body) {
   return data;
 }
 
-function applyState(state, { canvas = false } = {}) {
-  // Only server-side document changes (accept, undo, reset) re-render the canvas.
-  // A sync response never does, so words typed while it was in flight are never overwritten.
-  const docChanged = !S || canvas;
+function applyState(state, { doc = false } = {}) {
+  const first = !S;
   S = state;
-  if (docChanged) renderCanvas();
-  else renderAnnotations();
-  renderConversation();
+  // Only server-side document changes (accept, undo, reset) rebuild the editable text.
+  // A sync response never does, so words typed while it was in flight are never overwritten.
+  if (first || doc) renderDoc();
+  renderBelow();
   renderInspector();
-  renderMeta();
+  renderStatus();
 }
 
-// ---------------------------------------------------------------- Canvas
+async function act(method, url, body, doc = false) {
+  try { applyState(await api(method, url, body), { doc }); } catch (e) { toast(e.message, true); }
+}
 
-const canvas = $('#canvas');
+// ---------------------------------------------------------------- Document
+
+const docEl = $('#doc');
 
 function domPassages() {
-  return [...canvas.querySelectorAll('.passage')].map((el) => ({ id: el.dataset.id, text: el.innerText.replace(/\n+$/, '') }));
+  return [...docEl.querySelectorAll('.passage')].map((el) => ({ id: el.dataset.id, text: el.innerText.replace(/\n+$/, '') }));
+}
+const passageEl = (id) => docEl.querySelector(`.passage[data-id="${id}"]`);
+const blockEl = (id) => docEl.querySelector(`.block[data-id="${id}"]`);
+
+function renderDoc() {
+  const activeId = document.activeElement?.classList?.contains('passage') ? document.activeElement.dataset.id : null;
+  docEl.innerHTML = '';
+  for (const p of S.doc.passages) docEl.appendChild(makeBlock(p));
+  if (activeId) passageEl(activeId)?.focus();
 }
 
-function renderCanvas() {
-  const active = document.activeElement?.classList?.contains('passage') ? document.activeElement.dataset.id : null;
-  canvas.innerHTML = '';
-  for (const p of S.doc.passages) canvas.appendChild(passageBlock(p));
-  renderAnnotations();
-  if (active) canvas.querySelector(`.passage[data-id="${active}"]`)?.focus();
-}
-
-function passageBlock(p) {
-  const wrap = document.createElement('div');
-  wrap.className = 'passage-wrap';
-  wrap.dataset.id = p.id;
-  wrap.innerHTML = `
-    <div class="gutter" contenteditable="false">
-      <button class="keep-btn" title="Keep: protect this passage from Partner edits" aria-label="Keep passage"></button>
-    </div>
-    <div class="passage" data-id="${p.id}" spellcheck="true"></div>
-    <div class="annotations" contenteditable="false"></div>`;
-  const el = $('.passage', wrap);
+function makeBlock(p) {
+  const b = document.createElement('div');
+  b.className = 'block';
+  b.dataset.id = p.id;
+  b.innerHTML = `<button class="keep" contenteditable="false" tabindex="-1"></button><div class="passage" data-id="${p.id}" spellcheck="true"></div><div class="below" contenteditable="false"></div>`;
+  const el = $('.passage', b);
   el.contentEditable = 'plaintext-only';
   if (el.contentEditable !== 'plaintext-only') el.contentEditable = 'true';
   el.textContent = p.text;
-  el.dataset.placeholder = S.doc.passages.length === 1 ? 'Begin here…' : '';
-  $('.keep-btn', wrap).addEventListener('click', () => toggleKeep(p.id));
-  return wrap;
+  $('.keep', b).addEventListener('mousedown', (e) => e.preventDefault());
+  $('.keep', b).addEventListener('click', () => toggleKeep(p.id));
+  return b;
 }
 
-function renderAnnotations() {
-  if (!S) return;
-  const byId = Object.fromEntries(S.doc.passages.map((p) => [p.id, p]));
-  for (const wrap of canvas.querySelectorAll('.passage-wrap')) {
-    const id = wrap.dataset.id;
-    const p = byId[id];
-    wrap.classList.toggle('kept', !!p?.kept);
-    const btn = $('.keep-btn', wrap);
-    btn.textContent = p?.kept ? 'Kept' : 'Keep';
-    btn.title = p?.kept ? 'Kept — Partner edits are blocked. Click to release.' : 'Keep: protect this passage from Partner edits';
-    const ann = $('.annotations', wrap);
-    const items = [];
-    for (const pr of Object.values(S.proposals)) {
-      if (pr.status !== 'pending' && pr.status !== 'stale' && pr.status !== 'blocked') continue;
-      if (pr.targetId === id || pr.anchorId === id) items.push(proposalCard(pr, { inline: true }));
-    }
-    for (const c of Object.values(S.contributions)) {
-      if (c.type === 'observation' && c.targetId === id && !c.dismissed) {
-        items.push(`<div class="note observation"><span class="tag">Observation</span> ${esc(c.text)} ${whyButton(c)}</div>`);
-      }
-    }
-    ann.innerHTML = items.join('');
-    bindCardActions(ann);
-  }
-  // __start__ insertions
-  const startProps = Object.values(S.proposals).filter((pr) => pr.anchorId === '__start__' && ['pending', 'stale'].includes(pr.status));
-  let startBox = $('#start-annotations');
-  if (!startBox) {
-    startBox = document.createElement('div');
-    startBox.id = 'start-annotations';
-    startBox.className = 'annotations';
-    canvas.before(startBox);
-  }
-  startBox.innerHTML = startProps.map((pr) => proposalCard(pr, { inline: true })).join('');
-  bindCardActions(startBox);
-  $('#canvas-hint').classList.toggle('hidden', S.doc.passages.some((p) => p.text.trim()));
-}
-
-function scheduleSync() {
-  clearTimeout(syncTimer);
-  syncTimer = setTimeout(syncNow, 500);
-}
-
+function scheduleSync() { clearTimeout(syncTimer); syncTimer = setTimeout(syncNow, 450); }
 function syncNow() {
   clearTimeout(syncTimer);
   const passages = domPassages();
   syncing = syncing.then(async () => {
-    try {
-      const st = await api('PUT', '/api/document', { passages });
-      applyState(st);
-    } catch (e) { toast(e.message, true); }
+    try { applyState(await api('PUT', '/api/document', { passages })); } catch (e) { toast(e.message, true); }
   });
   return syncing;
 }
 
 function caretOffset(el) {
-  const sel = window.getSelection();
-  if (!sel.rangeCount) return 0;
-  const r = sel.getRangeAt(0);
+  const s = window.getSelection();
+  if (!s.rangeCount) return 0;
+  const r = s.getRangeAt(0);
   const pre = r.cloneRange();
   pre.selectNodeContents(el);
   pre.setEnd(r.startContainer, r.startOffset);
   return pre.toString().length;
 }
-
 function placeCaret(el, offset) {
   el.focus();
-  const sel = window.getSelection();
+  const r = textRange(el, offset, offset) || (() => { const x = document.createRange(); x.selectNodeContents(el); x.collapse(false); return x; })();
+  const s = window.getSelection();
+  s.removeAllRanges();
+  s.addRange(r);
+}
+function textRange(el, start, end) {
   const range = document.createRange();
-  let remaining = offset;
-  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-  let node = walker.nextNode();
-  while (node) {
-    if (remaining <= node.length) { range.setStart(node, remaining); range.collapse(true); sel.removeAllRanges(); sel.addRange(range); return; }
-    remaining -= node.length;
-    node = walker.nextNode();
+  let pos = 0, started = false;
+  const w = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let n = w.nextNode();
+  if (!n) { if (start === 0) { range.setStart(el, 0); range.setEnd(el, 0); return range; } return null; }
+  while (n) {
+    const len = n.length;
+    if (!started && start <= pos + len) { range.setStart(n, start - pos); started = true; }
+    if (started && end <= pos + len) { range.setEnd(n, end - pos); return range; }
+    pos += len;
+    n = w.nextNode();
   }
-  range.selectNodeContents(el);
-  range.collapse(false);
-  sel.removeAllRanges();
-  sel.addRange(range);
+  return null;
+}
+function insertBlocksAfter(block, texts) {
+  let last = block;
+  const made = [];
+  for (const t of texts) { const b = makeBlock({ id: rid(), text: t }); last.after(b); last = b; made.push(b); }
+  return made;
 }
 
-function insertPassagesAfter(wrap, texts) {
-  let last = wrap;
-  const created = [];
-  for (const t of texts) {
-    const w = passageBlock({ id: rid(), text: t, kept: false });
-    last.after(w);
-    last = w;
-    created.push(w);
-  }
-  return created;
-}
-
-canvas.addEventListener('input', () => { scheduleSync(); $('#canvas-hint').classList.add('hidden'); });
-
-canvas.addEventListener('keydown', (e) => {
+docEl.addEventListener('input', () => { scheduleSync(); paintHighlights(); updateEmpty(); });
+docEl.addEventListener('keydown', (e) => {
   const el = e.target.closest?.('.passage');
   if (!el) return;
-  const wrap = el.closest('.passage-wrap');
-  if (e.key === 'Enter' && !e.shiftKey) {
+  const block = el.closest('.block');
+  if (e.key === 'Enter' && !e.shiftKey && !e.metaKey && !e.ctrlKey) {
     e.preventDefault();
     const text = el.innerText.replace(/\n+$/, '');
     const off = caretOffset(el);
     el.textContent = text.slice(0, off);
-    const [w] = insertPassagesAfter(wrap, [text.slice(off)]);
-    placeCaret($('.passage', w), 0);
+    const [b] = insertBlocksAfter(block, [text.slice(off)]);
+    placeCaret($('.passage', b), 0);
     scheduleSync();
   } else if (e.key === 'Backspace' && caretOffset(el) === 0 && window.getSelection().isCollapsed) {
-    const prevWrap = wrap.previousElementSibling;
-    if (!prevWrap) return;
+    const prev = block.previousElementSibling;
+    if (!prev) return;
     e.preventDefault();
-    const prev = $('.passage', prevWrap);
-    const prevText = prev.innerText.replace(/\n+$/, '');
-    prev.textContent = prevText + el.innerText.replace(/\n+$/, '');
-    wrap.remove();
-    placeCaret(prev, prevText.length);
+    const pEl = $('.passage', prev);
+    const prevText = pEl.innerText.replace(/\n+$/, '');
+    pEl.textContent = prevText + el.innerText.replace(/\n+$/, '');
+    block.remove();
+    placeCaret(pEl, prevText.length);
     scheduleSync();
+  } else if (e.key === 'ArrowUp' && caretOffset(el) === 0) {
+    const prev = block.previousElementSibling;
+    if (prev) { e.preventDefault(); const pe = $('.passage', prev); placeCaret(pe, pe.textContent.length); }
+  } else if (e.key === 'ArrowDown' && caretOffset(el) === el.textContent.length) {
+    const next = block.nextElementSibling;
+    if (next) { e.preventDefault(); placeCaret($('.passage', next), 0); }
   }
 });
-
-canvas.addEventListener('paste', (e) => {
+docEl.addEventListener('paste', (e) => {
   const el = e.target.closest?.('.passage');
   if (!el) return;
   e.preventDefault();
   const pasted = (e.clipboardData.getData('text/plain') || '').replace(/\r\n/g, '\n');
-  const chunks = pasted.split(/\n\s*\n|\n/).map((s) => s.trim()).filter((s, i, a) => s || (i > 0 && i < a.length - 1));
-  const sel = window.getSelection();
-  if (!sel.isCollapsed) sel.deleteFromDocument();
+  const chunks = pasted.split(/\n\s*\n|\n/).map((s) => s.trim()).filter(Boolean);
+  const s = window.getSelection();
+  if (!s.isCollapsed) s.deleteFromDocument();
   const text = el.innerText.replace(/\n+$/, '');
   const off = caretOffset(el);
-  const before = text.slice(0, off);
-  const after = text.slice(off);
+  const before = text.slice(0, off), after = text.slice(off);
   if (chunks.length <= 1) {
-    el.textContent = before + (chunks[0] ?? pasted) + after;
-    placeCaret(el, (before + (chunks[0] ?? pasted)).length);
+    const ins = chunks[0] ?? pasted;
+    el.textContent = before + ins + after;
+    placeCaret(el, (before + ins).length);
   } else {
     el.textContent = before + chunks[0];
     const rest = chunks.slice(1);
     rest[rest.length - 1] += after;
-    const created = insertPassagesAfter(el.closest('.passage-wrap'), rest);
-    const lastEl = $('.passage', created[created.length - 1]);
-    placeCaret(lastEl, lastEl.textContent.length - after.length);
+    const made = insertBlocksAfter(el.closest('.block'), rest);
+    const last = $('.passage', made[made.length - 1]);
+    placeCaret(last, last.textContent.length - after.length);
   }
   scheduleSync();
+  updateEmpty();
+});
+docEl.addEventListener('click', (e) => {
+  const el = e.target.closest?.('.passage');
+  if (!el) return;
+  const off = caretOffset(el);
+  const note = annotations().find((a) => a.passageId === el.dataset.id && a.start <= off && off <= a.end);
+  if (note) flash(document.querySelector(`[data-note="${note.id}"]`));
 });
 
-document.addEventListener('selectionchange', () => {
-  const sel = window.getSelection();
-  if (!sel.rangeCount || sel.isCollapsed) return;
-  const r = sel.getRangeAt(0);
-  if (!canvas.contains(r.commonAncestorContainer)) return;
-  const text = sel.toString().trim();
-  if (!text) return;
-  const ids = [...canvas.querySelectorAll('.passage')].filter((p) => sel.containsNode(p, true)).map((p) => p.dataset.id);
-  if (!ids.length) return;
-  selection = { passageIds: ids, text };
-  renderSelectionChip();
-});
-
-function renderSelectionChip() {
-  $('#selection-chip').classList.toggle('hidden', !selection);
-  $('#selection-text').textContent = selection ? `“${short(selection.text, 160)}”` : '';
+function updateEmpty() {
+  const has = domPassages().some((p) => p.text.trim()) || (S && Object.keys(S.threads).length);
+  $('#empty-hint').classList.toggle('hidden', !!has);
 }
-$('#clear-selection').addEventListener('click', () => { selection = null; renderSelectionChip(); });
 
 async function toggleKeep(id) {
   await syncNow();
   const p = S.doc.passages.find((x) => x.id === id);
-  try { applyState(await api('POST', `/api/passages/${id}/keep`, { kept: !p?.kept })); } catch (e) { toast(e.message, true); }
+  await act('POST', `/api/passages/${id}/keep`, { kept: !p?.kept });
 }
 
-// ---------------------------------------------------------------- Conversation
+// ---------------------------------------------------------------- Highlights (shared attention + annotations)
 
-const conv = $('#conversation');
-
-function renderConversation() {
-  const atBottom = conv.scrollHeight - conv.scrollTop - conv.clientHeight < 60;
-  const html = [];
-  if (!S.conversation.length) {
-    html.push(`<div class="empty muted">Talk through an idea, paste notes, or select a passage and ask about it. The Partner proposes; you decide.</div>`);
+function annotations() {
+  if (!S) return [];
+  const out = [];
+  for (const c of Object.values(S.contributions)) {
+    if (c.type !== 'observation' || c.dismissed || !c.targetId || !c.anchorText) continue;
+    const el = passageEl(c.targetId);
+    if (!el) continue;
+    const i = el.textContent.indexOf(c.anchorText);
+    if (i < 0) continue; // stale: the words are gone — never point at unrelated text
+    out.push({ id: c.id, passageId: c.targetId, start: i, end: i + c.anchorText.length });
   }
-  for (const m of S.conversation) {
+  return out;
+}
+
+function paintHighlights() {
+  if (!window.CSS?.highlights || typeof Highlight === 'undefined') return;
+  const notes = new Highlight();
+  for (const a of annotations()) { const r = textRange(passageEl(a.passageId), a.start, a.end); if (r) notes.add(r); }
+  CSS.highlights.set('ws-note', notes);
+  const attn = new Highlight();
+  const target = pending?.selection || (askOpen() ? sel : null);
+  if (target && target.passageIds.length === 1 && Number.isInteger(target.start)) {
+    const el = passageEl(target.passageIds[0]);
+    if (el && el.textContent.slice(target.start, target.end) === target.text) { const r = textRange(el, target.start, target.end); if (r) attn.add(r); }
+  }
+  CSS.highlights.set('ws-attn', attn);
+}
+
+// ---------------------------------------------------------------- Selection → ask
+
+const askbar = $('#askbar');
+const askOpen = () => !$('#ask-form').classList.contains('hidden') && !askbar.classList.contains('hidden');
+
+function readSelection() {
+  const s = window.getSelection();
+  if (!s.rangeCount || s.isCollapsed) return null;
+  const r = s.getRangeAt(0);
+  if (!docEl.contains(r.commonAncestorContainer)) return null;
+  const text = s.toString().trim();
+  if (!text) return null;
+  const ids = [...docEl.querySelectorAll('.passage')].filter((p) => s.containsNode(p, true)).map((p) => p.dataset.id);
+  if (!ids.length) return null;
+  const out = { passageIds: ids, text, rect: r.getBoundingClientRect() };
+  if (ids.length === 1) {
+    const el = passageEl(ids[0]);
+    const pre = r.cloneRange(); pre.selectNodeContents(el); pre.setEnd(r.startContainer, r.startOffset);
+    const raw = s.toString();
+    const lead = raw.length - raw.trimStart().length;
+    out.start = pre.toString().length + lead;
+    out.end = out.start + text.length;
+  }
+  return out;
+}
+
+function showAskHint(s) {
+  const page = $('#page');
+  const pr = page.getBoundingClientRect();
+  askbar.style.top = `${s.rect.bottom - pr.top + page.scrollTop + 8}px`;
+  askbar.style.left = `${Math.max(16, Math.min(s.rect.left - pr.left, pr.width - 460))}px`;
+  askbar.classList.remove('hidden');
+  $('#ask-hint').classList.remove('hidden');
+  $('#ask-form').classList.add('hidden');
+}
+function openAsk() {
+  if (!sel) return;
+  $('#ask-hint').classList.add('hidden');
+  $('#ask-form').classList.remove('hidden');
+  $('#ask-quote').textContent = `“${short(sel.text, 180)}”`;
+  $('#ask-input').value = '';
+  $('#ask-input').focus();
+  paintHighlights();
+}
+function closeAsk() { askbar.classList.add('hidden'); $('#ask-form').classList.add('hidden'); paintHighlights(); }
+
+document.addEventListener('mouseup', (e) => { if (!askbar.contains(e.target)) setTimeout(captureSelection, 0); });
+document.addEventListener('keyup', (e) => { if (e.shiftKey && e.key.startsWith('Arrow')) captureSelection(); });
+function captureSelection() {
+  const s = readSelection();
+  if (s) { sel = s; showAskHint(s); }
+  else if (!askOpen()) { askbar.classList.add('hidden'); }
+}
+$('#ask-hint').addEventListener('mousedown', (e) => e.preventDefault());
+$('#ask-hint').addEventListener('click', openAsk);
+$('#ask-form').addEventListener('submit', (e) => { e.preventDefault(); const m = $('#ask-input').value.trim(); if (m) send(m, { selection: sel }); });
+askbar.querySelectorAll('.pill').forEach((b) => b.addEventListener('click', () => send(b.dataset.q, { selection: sel })));
+
+$('#dock').addEventListener('submit', (e) => { e.preventDefault(); const m = $('#dock-input').value.trim(); if (m) send(m, { selection: null }); });
+$('#dock').querySelectorAll('.pill').forEach((b) => b.addEventListener('click', () => send(b.dataset.q, { selection: null })));
+
+document.addEventListener('keydown', (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    const s = readSelection();
+    if (s) { sel = s; showAskHint(s); openAsk(); }
+    else $('#dock-input').focus();
+  } else if (e.key === 'Escape') {
+    if (askOpen() || !askbar.classList.contains('hidden')) closeAsk();
+    if (!inspector.classList.contains('hidden')) closeInspector();
+  }
+});
+
+// ---------------------------------------------------------------- Turns
+
+let tick = null;
+async function send(message, { selection, threadId = null }) {
+  if (pending) return toast('The Partner is still working on your last request.', true);
+  await syncNow();
+  const s = selection ? { passageIds: selection.passageIds, text: selection.text, start: selection.start, end: selection.end } : null;
+  const thread = threadId && S.threads[threadId];
+  pending = { threadId, anchorPassageId: thread ? thread.anchorPassageId : s ? s.passageIds[s.passageIds.length - 1] : null, message, selection: s, selectionText: s?.text, started: Date.now() };
+  closeAsk();
+  $('#dock-input').value = '';
+  window.getSelection().removeAllRanges();
+  renderBelow();
+  paintHighlights();
+  $('.thread.is-pending')?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  tick = setInterval(() => { const t = $('.thread.is-pending .elapsed'); if (t) t.textContent = `${Math.round((Date.now() - pending.started) / 1000)}s`; }, 500);
+  try {
+    const st = await api('POST', '/api/turn', { message, selection: s, threadId, passages: domPassages() });
+    pending = null;
+    applyState(st);
+    const th = document.querySelector(`.thread[data-thread="${st.turn.threadId}"]`);
+    th?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  } catch (e) {
+    pending = null;
+    renderBelow();
+    toast(e.message, true);
+  } finally {
+    clearInterval(tick);
+    paintHighlights();
+  }
+}
+
+// ---------------------------------------------------------------- Below each passage: proposals on the page + threads
+
+function renderBelow() {
+  if (!S) return;
+  const passages = Object.fromEntries(S.doc.passages.map((p) => [p.id, p]));
+  const domIds = new Set(domPassages().map((p) => p.id));
+  const slots = new Map(); // passageId|'__end__'|'__start__' -> html[]
+  const push = (k, h) => { if (!slots.has(k)) slots.set(k, []); slots.get(k).push(h); };
+
+  // proposals as track changes / draft paragraphs at their exact place
+  for (const pr of Object.values(S.proposals)) {
+    if (!['pending', 'stale', 'blocked'].includes(pr.status)) continue;
+    if (pr.operation === 'replace' && domIds.has(pr.targetId)) push(pr.targetId, ghostReplace(pr, passages[pr.targetId]));
+    else if (pr.operation === 'insert_after') push(pr.anchorId === '__start__' ? '__start__' : domIds.has(pr.anchorId) ? pr.anchorId : '__end__', ghostInsert(pr));
+  }
+  // threads beside the material they concern
+  const threads = Object.values(S.threads).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  for (const t of threads) push(t.anchorPassageId && domIds.has(t.anchorPassageId) ? t.anchorPassageId : '__end__', threadCard(t));
+  if (pending && !pending.threadId) push(pending.anchorPassageId && domIds.has(pending.anchorPassageId) ? pending.anchorPassageId : '__end__', pendingCard());
+
+  for (const block of docEl.querySelectorAll('.block')) {
+    const id = block.dataset.id;
+    const p = passages[id];
+    block.classList.toggle('kept', !!p?.kept);
+    block.classList.toggle('has-proposal', Object.values(S.proposals).some((x) => x.status === 'pending' && x.targetId === id));
+    const k = $('.keep', block);
+    k.textContent = p?.kept ? '🔒' : '🔓';
+    k.title = p?.kept ? 'Kept — the Partner cannot change this passage. Click to release.' : 'Keep this passage (protect it from Partner edits)';
+    const below = $('.below', block);
+    below.innerHTML = (slots.get(id) || []).join('');
+    bindActions(below);
+  }
+  $('#start-ghosts').innerHTML = (slots.get('__start__') || []).join('');
+  bindActions($('#start-ghosts'));
+  $('#end-threads').innerHTML = (slots.get('__end__') || []).join('');
+  bindActions($('#end-threads'));
+  updateEmpty();
+  paintHighlights();
+}
+
+function ghostReplace(pr, p) {
+  const text = p?.text ?? '';
+  let body;
+  const i = text.indexOf(pr.original);
+  if (pr.status === 'pending' && i >= 0) {
+    body = `${esc(text.slice(0, i))}<del>${esc(pr.original)}</del><ins>${esc(pr.proposed)}</ins>${esc(text.slice(i + pr.original.length))}`;
+  } else {
+    body = `<del>${esc(pr.original)}</del><ins>${esc(pr.proposed)}</ins>`;
+  }
+  return `<div class="ghost replace s-${pr.status}" data-proposal="${pr.id}">
+    <div class="ghost-text" data-proposed="${pr.id}">${body}</div>
+    ${proposalBar(pr)}
+  </div>`;
+}
+function ghostInsert(pr) {
+  return `<div class="ghost insert s-${pr.status}" data-proposal="${pr.id}">
+    <div class="ghost-text" data-proposed="${pr.id}"><ins>${esc(pr.proposed)}</ins></div>
+    ${proposalBar(pr)}
+  </div>`;
+}
+function proposalBar(pr) {
+  const c = S.contributions[pr.contributionId];
+  const label = pr.operation === 'insert_after' ? 'Partner draft' : 'Suggested change';
+  if (pr.status === 'pending') {
+    return `<div class="ghost-bar"><span class="spark">✦</span><span class="muted">${label}</span>
+      <button class="btn accept" data-accept="${pr.id}">Accept</button><button class="btn" data-edit-accept="${pr.id}">Edit</button><button class="btn" data-reject="${pr.id}">Reject</button>
+      ${c ? whyButton(c) : ''}</div>${c ? whyPanel(c) : ''}`;
+  }
+  return `<div class="ghost-bar warn"><span>${pr.status === 'stale' ? 'Out of date' : pr.status === 'blocked' ? 'Blocked' : pr.status}: ${esc(pr.statusReason)}</span>
+    ${pr.status === 'stale' ? `<button class="btn" data-fresh="${pr.id}">Ask again</button>` : ''}<button class="btn" data-reject="${pr.id}">Dismiss</button></div>`;
+}
+
+function threadCard(t) {
+  const msgs = S.conversation.filter((m) => m.threadId === t.id);
+  const isPending = pending && pending.threadId === t.id;
+  const asks = msgs.filter((m) => m.role === 'writer');
+  if (t.collapsed && !isPending) {
+    return `<div class="thread collapsed" data-thread="${t.id}"><button class="link" data-expand="${t.id}">✦ ${asks.length} exchange${asks.length === 1 ? '' : 's'} · “${esc(short(asks[0]?.text, 60))}”</button></div>`;
+  }
+  const parts = [];
+  for (const m of msgs) {
     if (m.role === 'writer') {
-      html.push(`<div class="msg writer">${m.selectionText ? `<div class="quote">“${esc(short(m.selectionText, 220))}”</div>` : ''}<div>${esc(m.text)}</div></div>`);
+      parts.push(`<div class="you">${m.selectionText && m === msgs[0] ? `<span class="q">“${esc(short(m.selectionText, 120))}”</span> ` : ''}${esc(m.text)}</div>`);
     } else if (m.role === 'system') {
-      html.push(`<div class="msg system">${esc(m.text)}</div>`);
+      parts.push(`<div class="sys">${esc(m.text)}</div>`);
     } else {
       const rec = S.records.find((r) => r.id === m.recordId);
-      html.push(`<div class="msg partner">${rec?.mode === 'mock' ? '<div class="mock-flag">MOCK reply — development only</div>' : ''}${(m.contributionIds || []).map((id) => contributionCard(S.contributions[id])).join('')}</div>`);
+      if (rec?.mode === 'mock') parts.push('<div class="sys">MOCK reply — development only, not the live Partner.</div>');
+      for (const id of m.contributionIds || []) parts.push(contribution(S.contributions[id], t));
     }
   }
-  conv.innerHTML = html.join('');
-  bindCardActions(conv);
-  if (atBottom) conv.scrollTop = conv.scrollHeight;
+  if (isPending) parts.push(`<div class="you">${esc(pending.message)}</div><div class="thinking">✦ <span>thinking</span> <span class="elapsed"></span></div>`);
+  return `<div class="thread ${isPending ? 'is-pending' : ''}" data-thread="${t.id}">
+    <button class="collapse" data-collapse="${t.id}" title="Fold this thread">–</button>
+    ${parts.join('')}
+    ${isPending ? '' : `<form class="reply" data-reply="${t.id}"><input placeholder="Reply…" autocomplete="off"></form>`}
+  </div>`;
+}
+function pendingCard() {
+  return `<div class="thread is-pending">${pending.selectionText ? `<div class="you"><span class="q">“${esc(short(pending.selectionText, 120))}”</span> ${esc(pending.message)}</div>` : `<div class="you">${esc(pending.message)}</div>`}
+    <div class="thinking">✦ <span>thinking</span> <span class="elapsed"></span></div></div>`;
 }
 
-function whyButton(c) {
-  return `<button class="link why-btn" data-why="${c.id}">${openWhy.has(c.id) ? 'Hide why' : 'Why?'}</button>`;
+function contribution(c, t) {
+  if (!c) return '';
+  const why = whyButton(c);
+  switch (c.type) {
+    case 'message':
+      return `<div class="pc msg"><div class="ptext">${md(c.text)}</div><div class="meta">${why}</div>${whyPanel(c)}</div>`;
+    case 'observation': {
+      const el = c.targetId && passageEl(c.targetId);
+      const stale = c.anchorText && (!el || !el.textContent.includes(c.anchorText));
+      return `<div class="pc note ${stale ? 'stale' : ''} ${c.dismissed ? 'dismissed' : ''}" data-note="${c.id}">
+        ${c.anchorText ? `<button class="anchor" data-goto-note="${c.id}">“${esc(short(c.anchorText, 80))}”</button>` : ''}
+        <div class="ptext">${md(c.text)}</div>
+        <div class="meta">${stale ? '<span class="tag">text changed since</span>' : ''}${c.dismissed ? '<span class="tag">dismissed</span>' : `<button class="link" data-dismiss="${c.id}">Dismiss</button>`}${why}</div>${whyPanel(c)}</div>`;
+    }
+    case 'options':
+      return `<div class="pc options">${c.text ? `<div class="ptext">${md(c.text)}</div>` : ''}
+        <div class="alts">${c.options.map((o) => {
+          const prev = o.proposalId && S.proposals[o.proposalId];
+          const pr = prev && ['pending', 'accepted'].includes(prev.status) ? prev : null; // rejected/undone/stale alternatives can be tried again
+          return `<div class="alt"><div class="alt-label">${esc(o.label)}</div><div class="alt-text">${esc(o.text)}</div>
+            <div class="alt-actions">
+              ${c.targetId ? (pr ? `<span class="muted">${pr.status === 'pending' ? 'on the page ↑' : esc(pr.status)}</span>` : `<button class="btn" data-propose-option="${c.id}|${o.id}">Try it on the page</button>`) : `<button class="btn" data-develop="${t.id}|${esc(o.label)}">Develop this</button>`}
+              <button class="link" data-copy="${esc(o.text)}">Copy</button>
+            </div></div>`;
+        }).join('')}</div>
+        <div class="meta"><span class="muted">Your original stays as it is until you choose.</span>${why}</div>${whyPanel(c)}</div>`;
+    case 'proposal': {
+      const pr = S.proposals[c.proposalId];
+      const where = pr.targetId || pr.anchorId;
+      const here = where === t.anchorPassageId;
+      const state = { pending: here ? 'on the page above' : 'on the page', accepted: 'accepted', rejected: 'rejected', undone: 'accepted, then undone', stale: 'out of date', blocked: 'blocked', invalid: 'could not be placed' }[pr.status];
+      return `<div class="pc prop"><div class="ptext">${c.text ? md(c.text) : ''} <span class="muted">— ${pr.operation === 'insert_after' ? 'drafted' : 'suggested a change'}, ${esc(state)}</span>
+        ${pr.status === 'invalid' ? `<div class="sys">${esc(pr.statusReason)}</div>` : ''}</div>
+        <div class="meta">${pr.status === 'pending' && where && where !== '__start__' ? `<button class="link" data-goto="${where}">Show</button>` : ''}${pr.status === 'accepted' ? `<button class="link" data-undo="${pr.id}">Undo</button>` : ''}${why}</div>${whyPanel(c)}</div>`;
+    }
+    case 'understanding_update': {
+      const u = S.understanding.find((x) => x.id === c.understandingId);
+      if (!u) return '';
+      if (editing.understanding === u.id && !inspectorVisible()) {
+        return `<div class="pc chip"><input class="inline-edit" data-u-inline="${u.id}" value="${esc(u.text)}"><button class="btn accept" data-u-inline-save="${u.id}">Save</button><button class="link" data-u-inline-cancel>Cancel</button></div>`;
+      }
+      return `<div class="pc chip ${u.status === 'removed' ? 'dismissed' : ''}"><span class="tag ${u.basis}">${u.basis === 'inferred' ? 'Partner infers' : 'You said'}</span> ${esc(u.text)}
+        ${u.status === 'removed' ? '<span class="muted">removed</span>' : `<button class="link" data-u-correct="${u.id}">Correct</button><button class="link" data-remove-understanding="${u.id}">Remove</button>`}</div>`;
+    }
+    case 'policy_update': {
+      const ps = S.policySuggestions[c.policySuggestionId];
+      return `<div class="pc chip"><span class="tag policy">Suggested instruction</span> ${esc(c.text)}
+        ${ps?.status === 'pending' ? `<button class="btn accept" data-policy="${ps.id}|approve">Use it</button><button class="link" data-policy="${ps.id}|edit">Edit</button><button class="link" data-policy="${ps.id}|decline">No</button>` : `<span class="muted">${esc(ps?.status)}</span>`}${why}${whyPanel(c)}</div>`;
+    }
+  }
+  return '';
 }
+
+function whyButton(c) { return `<button class="link why" data-why="${c.id}">${openWhy.has(c.id) ? 'Hide why' : 'Why?'}</button>`; }
 
 function whyPanel(c) {
   if (!openWhy.has(c.id)) return '';
@@ -288,132 +506,72 @@ function whyPanel(c) {
     const at = supplied.find((s) => s.id === id);
     const r = lib[id];
     const src = r?.sources?.[0];
-    return `<li><b>${esc(r?.title || id)}</b> <span class="muted">${esc(id)} v${at?.version ?? '?'}</span>${src ? ` · <a href="${esc(src.url)}" target="_blank" rel="noopener">${esc(src.label)}</a>` : ''}${r && at && r.version !== at.version ? ' <span class="muted">(since edited)</span>' : ''}</li>`;
+    return `<li><b>${esc(r?.title || id)}</b> <span class="muted">${esc(id)} v${at?.version ?? '?'}</span>${src ? ` · <a href="${esc(src.url)}" target="_blank" rel="noopener">${esc(src.label)}</a>` : ''}</li>`;
   }).join('');
   const entry = rec?.contributions.find((x) => x.contributionId === c.id);
-  return `<div class="why">
-    <div><span class="k">Stated reason</span> ${esc(c.reason) || '<span class="muted">(none given)</span>'}</div>
-    <div><span class="k">Cited practices</span> ${cited ? `<ul>${cited}</ul>` : '<span class="muted">None cited. (A valid outcome.)</span>'}</div>
-    ${c.suppressedCitations?.length ? `<div class="warn">Suppressed citation to unsupplied record(s): ${c.suppressedCitations.map(esc).join(', ')}</div>` : ''}
+  return `<div class="whybox">
+    <div><span class="k">Reason given</span> ${esc(c.reason) || '<span class="muted">none</span>'}</div>
+    <div><span class="k">Practices cited</span> ${cited ? `<ul>${cited}</ul>` : '<span class="muted">none (that’s allowed)</span>'}</div>
+    ${c.suppressedCitations?.length ? `<div class="warn">Ignored citation to practice(s) not supplied on this turn: ${c.suppressedCitations.map(esc).join(', ')}</div>` : ''}
     <div><span class="k">What happened</span> ${esc(outcomeOf(c, entry))}</div>
-    <div class="muted small">The stated reason is the Partner’s account at the time, not a trace of its internal reasoning. ${supplied.length} practice(s) were supplied on this turn.</div>
-    <button class="link" data-open-record="${c.recordId}">Open contribution record</button>
+    <div class="muted small">The reason is the Partner’s account at the time, not a trace of its internal reasoning. ${supplied.length} practices were available on this turn. ${rec ? `Served by ${esc(rec.servedModels.join(', ') || rec.requestedModel)}.` : ''}</div>
+    <button class="link" data-open-record="${c.recordId}">Open the full record</button>
   </div>`;
 }
 
 function outcomeOf(c, entry) {
   if (c.proposalId) {
     const pr = S.proposals[c.proposalId];
-    const map = { pending: 'Proposal pending — the draft is unchanged until you accept.', accepted: pr.applied?.writerModified ? 'You accepted it with your own changes.' : 'You accepted it; the target passage changed.', rejected: 'You rejected it; the draft is unchanged.', undone: 'Accepted, then undone; the passage was restored.', stale: `Stale: ${pr.statusReason}`, blocked: `Blocked: ${pr.statusReason}`, invalid: `Invalid: ${pr.statusReason}` };
+    const map = { pending: 'Waiting on you — the writing is unchanged until you accept.', accepted: pr.applied?.writerModified ? 'You accepted it with your own changes.' : 'You accepted it.', rejected: 'You rejected it; the writing is unchanged.', undone: 'Accepted, then undone; the passage was restored.', stale: `Out of date: ${pr.statusReason}`, blocked: `Blocked: ${pr.statusReason}`, invalid: `Not placed: ${pr.statusReason}` };
     return map[pr.status] || pr.status;
   }
   if (c.policySuggestionId) {
     const ps = S.policySuggestions[c.policySuggestionId];
-    return ps.status === 'pending' ? 'Suggested instruction awaiting your approval; not active.' : ps.status === 'approved' ? 'You approved it; it is now an active instruction.' : 'You declined it.';
+    return ps.status === 'pending' ? 'Suggested instruction, not active unless you approve it.' : ps.status === 'approved' ? 'You approved it; it is an active instruction.' : 'You declined it.';
   }
-  return entry?.outcome || 'Displayed; the draft stayed unchanged.';
+  if (c.dismissed) return 'You dismissed it; the writing is unchanged.';
+  return entry?.outcome || 'The writing stayed unchanged.';
 }
 
-function citeTags(c) {
-  if (!c.cited.length) return '';
-  const lib = Object.fromEntries(S.library.map((r) => [r.id, r]));
-  return `<div class="cites">${c.cited.map((id) => `<span class="cite" title="${esc(id)}">${esc(lib[id]?.title || id)}</span>`).join('')}</div>`;
-}
-
-function contributionCard(c) {
-  if (!c) return '';
-  const head = (label) => `<div class="card-head"><span class="tag t-${c.type}">${label}</span>${whyButton(c)}</div>`;
-  let body = '';
-  switch (c.type) {
-    case 'message':
-      body = `${head('Partner')}<div class="text">${esc(c.text)}</div>`;
-      break;
-    case 'observation':
-      body = `${head('Observation')}<div class="text">${esc(c.text)}</div>${c.targetId ? `<button class="link" data-goto="${c.targetId}">Show passage</button>` : ''}`;
-      break;
-    case 'options':
-      body = `${head('Alternatives')}<div class="text">${esc(c.text)}</div>
-        <div class="options">${c.options.map((o) => {
-          const pr = o.proposalId && S.proposals[o.proposalId];
-          return `<div class="option"><div class="opt-label">${esc(o.label)}</div><div class="opt-text">${esc(o.text)}</div>
-            <div class="row">
-              <button class="small" data-copy="${esc(o.text)}">Copy</button>
-              ${c.targetId ? (pr ? `<span class="muted small">Proposed (${pr.status})</span>` : `<button class="small" data-propose-option="${c.id}|${o.id}">Use as proposal</button>`) : ''}
-            </div></div>`;
-        }).join('')}</div>
-        <div class="muted small">Alternatives are temporary; your original stays intact until you choose.</div>`;
-      break;
-    case 'proposal':
-      body = `${head('Proposal')}${c.text ? `<div class="text">${esc(c.text)}</div>` : ''}${proposalCard(S.proposals[c.proposalId], { inline: false })}`;
-      break;
-    case 'understanding_update': {
-      const u = S.understanding.find((x) => x.id === c.understandingId);
-      body = `${head('Understanding')}<div class="text">${esc(u?.text ?? c.text)}</div>
-        <div class="row"><span class="basis b-${u?.basis}">${esc(u?.basis)}</span><span class="muted small">${esc(u?.category)}</span>
-        ${u?.status === 'removed' ? '<span class="muted small">Removed</span>' : `<button class="small" data-edit-understanding="${u?.id}">Correct</button><button class="small" data-remove-understanding="${u?.id}">Remove</button>`}</div>`;
-      break;
-    }
-    case 'policy_update': {
-      const ps = S.policySuggestions[c.policySuggestionId];
-      body = `${head('Suggested instruction')}<div class="text">${esc(c.text)}</div>
-        ${ps?.status === 'pending' ? `<div class="row"><button class="small primary" data-policy="${ps.id}|approve">Approve</button><button class="small" data-policy="${ps.id}|edit">Edit &amp; approve</button><button class="small" data-policy="${ps.id}|decline">Decline</button></div><div class="muted small">Not active unless you approve.</div>` : `<div class="muted small">${esc(ps?.status)}</div>`}`;
-      break;
-    }
-  }
-  return `<div class="card c-${c.type}">${body}${citeTags(c)}${whyPanel(c)}</div>`;
-}
-
-function proposalCard(pr, { inline }) {
-  if (!pr) return '';
-  const p = S.doc.passages.find((x) => x.id === (pr.targetId || pr.applied?.passageId));
-  const where = pr.operation === 'insert_after' ? (pr.anchorId === '__start__' ? 'Insert at the beginning' : 'Insert a new paragraph after this one') : 'Replace';
-  const statusLine = pr.status === 'pending' ? '' : `<div class="status s-${pr.status}">${esc(pr.status)}${pr.statusReason ? ` — ${esc(pr.statusReason)}` : ''}</div>`;
-  const diff = pr.operation === 'replace'
-    ? `<div class="diff"><div class="del">${esc(pr.original)}</div><div class="ins" data-proposed="${pr.id}">${esc(pr.applied?.text ?? pr.proposed)}</div></div>`
-    : `<div class="diff"><div class="ins" data-proposed="${pr.id}">${esc(pr.applied?.text ?? pr.proposed)}</div></div>`;
-  let actions = '';
-  if (pr.status === 'pending') {
-    actions = `<div class="row"><button class="small primary" data-accept="${pr.id}">Accept</button><button class="small" data-edit-accept="${pr.id}">Edit</button><button class="small" data-reject="${pr.id}">Reject</button>${!inline && p ? `<button class="link" data-goto="${p.id}">Show in draft</button>` : ''}</div>`;
-  } else if (pr.status === 'accepted') {
-    actions = `<div class="row"><button class="small" data-undo="${pr.id}">Undo</button></div>`;
-  } else if (pr.status === 'stale' || pr.status === 'blocked') {
-    actions = `<div class="row"><button class="small" data-reject="${pr.id}">Dismiss</button>${pr.status === 'stale' ? `<button class="small" data-fresh="${pr.id}">Ask for a fresh revision</button>` : ''}</div>`;
-  }
-  return `<div class="proposal ${inline ? 'inline' : ''} p-${pr.status}"><div class="muted small">${where}${inline ? ' · Partner proposal' : ''}</div>${diff}${statusLine}${actions}</div>`;
-}
-
-function bindCardActions(root) {
-  root.querySelectorAll('[data-why]').forEach((b) => b.addEventListener('click', () => {
-    const id = b.dataset.why;
-    openWhy.has(id) ? openWhy.delete(id) : openWhy.add(id);
-    renderConversation();
-    renderAnnotations();
+function bindActions(root) {
+  const on = (q, fn) => root.querySelectorAll(q).forEach((el) => el.addEventListener('click', (e) => { e.preventDefault(); fn(el, e); }));
+  on('[data-why]', (b) => { const id = b.dataset.why; openWhy.has(id) ? openWhy.delete(id) : openWhy.add(id); renderBelow(); });
+  on('[data-accept]', (b) => accept(b.dataset.accept, b));
+  on('[data-edit-accept]', (b) => editAccept(b.dataset.editAccept, b));
+  on('[data-reject]', (b) => act('POST', `/api/proposals/${b.dataset.reject}/reject`));
+  on('[data-undo]', async (b) => { await syncNow(); act('POST', `/api/proposals/${b.dataset.undo}/undo`, { passages: domPassages() }, true); });
+  on('[data-fresh]', (b) => askFresh(b.dataset.fresh));
+  on('[data-goto]', (b) => flash(blockEl(b.dataset.goto)));
+  on('[data-goto-note]', (b) => gotoNote(b.dataset.gotoNote));
+  on('[data-copy]', (b) => { navigator.clipboard.writeText(b.dataset.copy); toast('Copied'); });
+  on('[data-propose-option]', (b) => { const [cid, oid] = b.dataset.proposeOption.split('|'); act('POST', `/api/contributions/${cid}/options/${oid}/propose`); });
+  on('[data-develop]', (b) => { const [tid, label] = b.dataset.develop.split('|'); send(`Develop this direction: ${label}`, { selection: null, threadId: tid }); });
+  on('[data-dismiss]', (b) => act('POST', `/api/contributions/${b.dataset.dismiss}/dismiss`));
+  on('[data-collapse]', (b) => act('PATCH', `/api/threads/${b.dataset.collapse}`, { collapsed: true }));
+  on('[data-expand]', (b) => act('PATCH', `/api/threads/${b.dataset.expand}`, { collapsed: false }));
+  on('[data-u-correct]', (b) => { editing.understanding = b.dataset.uCorrect; renderBelow(); root.querySelector?.(`[data-u-inline="${b.dataset.uCorrect}"]`)?.focus(); });
+  on('[data-u-inline-save]', (b) => { const id = b.dataset.uInlineSave; const text = document.querySelector(`[data-u-inline="${id}"]`).value; editing.understanding = null; act('PATCH', `/api/understanding/${id}`, { text }); });
+  on('[data-u-inline-cancel]', () => { editing.understanding = null; renderBelow(); });
+  on('[data-remove-understanding]', (b) => act('DELETE', `/api/understanding/${b.dataset.removeUnderstanding}`));
+  on('[data-policy]', (b) => decidePolicy(...b.dataset.policy.split('|')));
+  on('[data-open-record]', (b) => { focusRecordId = b.dataset.openRecord; expandedRecords.add(focusRecordId); openInspector('records'); });
+  root.querySelectorAll('[data-reply]').forEach((f) => f.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const v = $('input', f).value.trim();
+    if (v) send(v, { selection: null, threadId: f.dataset.reply });
   }));
-  root.querySelectorAll('[data-accept]').forEach((b) => b.addEventListener('click', () => accept(b.dataset.accept, b)));
-  root.querySelectorAll('[data-edit-accept]').forEach((b) => b.addEventListener('click', () => editAccept(b.dataset.editAccept, b)));
-  root.querySelectorAll('[data-reject]').forEach((b) => b.addEventListener('click', () => act('POST', `/api/proposals/${b.dataset.reject}/reject`)));
-  root.querySelectorAll('[data-undo]').forEach((b) => b.addEventListener('click', async () => { await syncNow(); act('POST', `/api/proposals/${b.dataset.undo}/undo`, { passages: domPassages() }, true); }));
-  root.querySelectorAll('[data-fresh]').forEach((b) => b.addEventListener('click', () => freshRevision(b.dataset.fresh)));
-  root.querySelectorAll('[data-goto]').forEach((b) => b.addEventListener('click', () => gotoPassage(b.dataset.goto)));
-  root.querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click', () => { navigator.clipboard.writeText(b.dataset.copy); toast('Copied'); }));
-  root.querySelectorAll('[data-propose-option]').forEach((b) => b.addEventListener('click', () => { const [cid, oid] = b.dataset.proposeOption.split('|'); act('POST', `/api/contributions/${cid}/options/${oid}/propose`); }));
-  root.querySelectorAll('[data-edit-understanding]').forEach((b) => b.addEventListener('click', () => { editing.understanding = b.dataset.editUnderstanding; openInspector('understanding'); }));
-  root.querySelectorAll('[data-remove-understanding]').forEach((b) => b.addEventListener('click', () => act('DELETE', `/api/understanding/${b.dataset.removeUnderstanding}`)));
-  root.querySelectorAll('[data-policy]').forEach((b) => b.addEventListener('click', () => decidePolicy(...b.dataset.policy.split('|'))));
-  root.querySelectorAll('[data-open-record]').forEach((b) => b.addEventListener('click', () => { focusRecordId = b.dataset.openRecord; expandedRecords.add(focusRecordId); openInspector('records'); }));
 }
-
-async function act(method, url, body, canvasRender = false) {
-  try { applyState(await api(method, url, body), { canvas: canvasRender }); } catch (e) { toast(e.message, true); }
-}
+const bindCardActions = bindActions; // used by the inspector
 
 async function accept(id, btn, editedText) {
-  if (btn) btn.disabled = true; // a double-click sends one request; the server is idempotent anyway
+  if (btn) btn.disabled = true; // one request per click; the server is idempotent as well
   await syncNow();
   try {
     const st = await api('POST', `/api/proposals/${id}/accept`, { passages: domPassages(), editedText });
-    applyState(st, { canvas: true });
-    toast(st.alreadyApplied ? 'Already applied — nothing changed.' : 'Accepted. Undo is on the proposal.');
+    applyState(st, { doc: true });
+    const pr = st.proposals[id];
+    flash(blockEl(pr.applied?.passageId));
+    toast(st.alreadyApplied ? 'Already applied — nothing changed.' : 'Accepted.', false, st.alreadyApplied ? null : { label: 'Undo', fn: () => act('POST', `/api/proposals/${id}/undo`, { passages: domPassages() }, true) });
   } catch (e) { toast(e.message, true); }
 }
 
@@ -421,76 +579,44 @@ function editAccept(id, btn) {
   const box = document.querySelector(`[data-proposed="${id}"]`);
   if (!box) return;
   const pr = S.proposals[id];
-  box.innerHTML = `<textarea class="edit-proposal" rows="4">${esc(pr.proposed)}</textarea><div class="row"><button class="small primary" data-confirm>Accept my version</button><button class="small" data-cancel>Cancel</button></div>`;
+  box.innerHTML = `<textarea class="edit-proposal" rows="3">${esc(pr.proposed)}</textarea><div class="row"><button class="btn accept" data-confirm>Accept my version</button><button class="link" data-cancel>Cancel</button></div>`;
   const ta = $('textarea', box);
   ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
   $('[data-confirm]', box).addEventListener('click', (e) => accept(id, e.target, ta.value));
-  $('[data-cancel]', box).addEventListener('click', () => { renderConversation(); renderAnnotations(); });
+  $('[data-cancel]', box).addEventListener('click', () => renderBelow());
   btn.disabled = true;
 }
 
-function freshRevision(id) {
+function askFresh(id) {
   const pr = S.proposals[id];
   const p = S.doc.passages.find((x) => x.id === pr.targetId);
   if (!p) return toast('That passage is gone.', true);
-  selection = { passageIds: [p.id], text: p.text };
-  renderSelectionChip();
-  $('#message').value = 'I changed this passage. Please propose a fresh revision of it as it stands now.';
-  $('#message').focus();
+  send('I changed this passage since your suggestion. Suggest a fresh revision of it as it stands now.', { selection: { passageIds: [p.id], text: p.text, start: 0, end: p.text.length }, threadId: null });
 }
 
 async function decidePolicy(id, action) {
   if (action === 'edit') {
     const ps = S.policySuggestions[id];
-    const text = prompt('Edit the instruction before approving it:', ps.text);
+    const text = prompt('Edit the instruction before using it:', ps.text);
     if (text == null) return;
     return act('POST', `/api/policy-suggestions/${id}`, { approve: true, text });
   }
   return act('POST', `/api/policy-suggestions/${id}`, { approve: action === 'approve' });
 }
 
-function gotoPassage(id) {
-  const el = canvas.querySelector(`.passage-wrap[data-id="${id}"]`);
-  if (!el) return toast('That passage is no longer in the draft.', true);
+function flash(el) {
+  if (!el) return;
   el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  el.classList.add('flash');
-  setTimeout(() => el.classList.remove('flash'), 1400);
+  el.classList.remove('flash'); void el.offsetWidth; el.classList.add('flash');
 }
-
-// ---------------------------------------------------------------- Composer
-
-let thinkingTimer = null;
-$('#composer').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const message = $('#message').value.trim();
-  if (!message) return;
-  const send = $('#send');
-  send.disabled = true;
-  const started = Date.now();
-  $('#thinking').classList.remove('hidden');
-  thinkingTimer = setInterval(() => { $('#elapsed').textContent = `${Math.round((Date.now() - started) / 1000)}s`; }, 500);
-  await syncNow();
-  const sel = selection;
-  try {
-    const st = await api('POST', '/api/turn', { message, selection: sel, passages: domPassages() });
-    $('#message').value = '';
-    selection = null;
-    renderSelectionChip();
-    applyState(st);
-    conv.scrollTop = conv.scrollHeight;
-  } catch (err) {
-    toast(err.message, true);
-  } finally {
-    clearInterval(thinkingTimer);
-    $('#thinking').classList.add('hidden');
-    $('#elapsed').textContent = '';
-    send.disabled = false;
-  }
-});
-$('#message').addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) $('#composer').requestSubmit();
-});
-document.querySelectorAll('#quick-chips .chip').forEach((b) => b.addEventListener('click', () => { $('#message').value = b.dataset.q; $('#message').focus(); }));
+function gotoNote(id) {
+  const a = annotations().find((x) => x.id === id);
+  if (!a) return toast('Those words are no longer in the draft.', true);
+  flash(blockEl(a.passageId));
+  const r = textRange(passageEl(a.passageId), a.start, a.end);
+  if (r) { const s = window.getSelection(); s.removeAllRanges(); s.addRange(r); }
+}
 
 // ---------------------------------------------------------------- Inspector
 
@@ -695,37 +821,44 @@ function bindInspector(root) {
 
 // ---------------------------------------------------------------- Misc
 
-function renderMeta() {
-  const b = $('#mode-badge');
+const inspectorVisible = () => !inspector.classList.contains('hidden');
+
+function renderStatus() {
+  const el = $('#status');
   const served = [...S.records].reverse().find((r) => r.status === 'ok')?.servedModels?.join(', ');
-  b.textContent = S.meta.mode === 'mock' ? 'MOCK Partner — not live' : `Live · ${served ? `last reply: ${served}` : S.meta.model}`;
-  b.className = `badge ${S.meta.mode === 'mock' ? 'warn-bg' : 'ok-bg'}`;
+  if (S.meta.mode === 'mock') { el.textContent = 'MOCK Partner — not live'; el.className = 'status-dot mock'; return; }
+  el.textContent = served ? `Partner live · ${served}` : 'Partner live';
+  el.className = 'status-dot live';
+  el.title = `Runs through your local claude CLI (model: ${S.meta.model})`;
 }
 
 $('#copy-btn').addEventListener('click', async () => {
   await navigator.clipboard.writeText(domPassages().map((p) => p.text).filter((t) => t.trim()).join('\n\n'));
-  toast('Writing copied to clipboard');
+  toast('Writing copied');
 });
 
 $('#reset-btn').addEventListener('click', async () => {
-  if (!confirm('Start a new session? The current draft, conversation and records will be cleared.')) return;
-  selection = null;
-  renderSelectionChip();
+  if (!confirm('Start a new session? The draft, threads and records will be cleared.')) return;
+  sel = null;
+  closeInspector();
   act('POST', '/api/reset', null, true);
 });
 
 let toastTimer;
-function toast(msg, isError = false) {
+function toast(msg, isError = false, action = null) {
   const t = $('#toast');
-  t.textContent = msg;
+  t.innerHTML = `<span>${esc(msg)}</span>${action ? `<button class="link light">${esc(action.label)}</button>` : ''}`;
   t.className = `toast ${isError ? 'error' : ''}`;
+  if (action) $('button', t).addEventListener('click', () => { t.classList.add('hidden'); action.fn(); });
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add('hidden'), isError ? 6000 : 2500);
+  toastTimer = setTimeout(() => t.classList.add('hidden'), isError ? 6000 : action ? 6000 : 2200);
 }
 
 window.addEventListener('beforeunload', () => {
-  const passages = domPassages();
-  navigator.sendBeacon?.('/api/document', new Blob([JSON.stringify({ passages })], { type: 'application/json' }));
+  navigator.sendBeacon?.('/api/document', new Blob([JSON.stringify({ passages: domPassages() })], { type: 'application/json' }));
 });
 
-api('GET', '/api/state').then((st) => applyState(st, { canvas: true })).catch((e) => toast(e.message, true));
+api('GET', '/api/state').then((st) => {
+  applyState(st, { doc: true });
+  if (!domPassages().some((p) => p.text.trim())) passageEl(S.doc.passages[0].id)?.focus();
+}).catch((e) => toast(e.message, true));

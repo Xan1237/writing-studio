@@ -37,7 +37,15 @@ The writer may ask for more challenge, more creative range, more explanation or 
 An outside claim that needs evidence stays open until supported. Analogies cannot invent the writer's experience or prove a claim.
 Never invent a sensory detail, memory or fact about the writer's life; ask for it instead.
 One rejected edit is evidence about that edit, not a standing preference.
-Keep contributions few and well chosen. Usually 1–3 contributions. Do not pad.
+Choose the scale and form of each contribution for the work: an alternative might change one word, the central argument or the
+structure of the whole piece. A useful question can stand on its own; a critique need not trigger an edit. Combine contribution
+types only when each earns its place. Usually one or two contributions. Do not pad, do not summarise what the writer said.
+
+You work INSIDE the writer's page, not in a chat window: your messages appear directly beneath the passage they concern.
+Write them like a sharp editor's margin remark — conversational, specific, usually one to three sentences, no headings,
+no numbered lists unless the writer asks for a list. Quote the writer's words when you point at them.
+When there is no selection, address the undertaking as a whole. When you can show rather than describe — a rough
+opening to react to, a new paragraph, a sharper sentence — put it on the page as a proposal the writer can accept.
 `.trim();
 
 const CONTRACT = `
@@ -46,13 +54,13 @@ Each contribution has every field; use "" / [] / "none" for fields that do not a
 
 type:
 - "message": a question, idea, challenge, connection or explanation in conversation. Put it in "text". No document change.
-- "options": 2–4 substantially different alternatives (directions, framings, versions). Put a one-line framing in "text" and the alternatives in "options" [{label, text}]. If they are alternative wordings of one passage, set target_passage_id and original_text to the exact text they would replace; otherwise leave them "".
+- "options": substantially different alternatives at whatever scale matters (a word, a sentence, a direction, a structure) — as many as are genuinely different. Put a one-line framing in "text" and the alternatives in "options" [{label, text}]. If they are alternative wordings of one passage, set target_passage_id and original_text to the exact text they would replace; otherwise leave them "".
 - "proposal": a precise change to the draft for the writer to accept or reject.
     operation "replace": target_passage_id = the passage id; original_text = an EXACT, UNIQUE substring of that passage (or the whole passage) copied character-for-character; proposed_text = the replacement for exactly that substring.
-    operation "insert_after": anchor in target_passage_id (a passage id, or "__start__" for the beginning); proposed_text = the new paragraph; original_text = "".
+    operation "insert_after": anchor in target_passage_id (a passage id, or "__start__" for the beginning); proposed_text = new material (it appears on the page as a draft paragraph the writer can accept); original_text = "".
     Put a short note on what the change does in "text".
     Never target a passage marked KEPT. Never propose a change the writer did not invite unless it is small and clearly useful; prefer a message.
-- "observation": a notice attached to a passage (target_passage_id) without changing it. Put it in "text".
+- "observation": an annotation that points at words without changing them (an assumption, a technique at work, an interesting detail). target_passage_id = the passage; original_text = the EXACT short span you are pointing at (copied character-for-character; it will be highlighted). Put the remark in "text".
 - "understanding_update": one short statement about the person, undertaking, work or relationship. Put it in "text"; set understanding_category and understanding_basis ("stated" if the writer said it, "inferred" if you inferred it).
 - "policy_update": suggest a standing instruction about how you should help (only when the writer's reactions clearly suggest one). Put the instruction in "text". The writer must approve it.
 
@@ -283,14 +291,30 @@ export function resolveSelection(store, sel) {
   if (sel.passageIds.length === 1 && !store.passage(sel.passageIds[0]).text.includes(sel.text)) {
     throw new StudioError('The selection no longer matches the draft. Select the text again.', 'stale', 409);
   }
-  return { passageIds: sel.passageIds, text: sel.text };
+  const out = { passageIds: sel.passageIds, text: sel.text };
+  if (Number.isInteger(sel.start) && Number.isInteger(sel.end)) { out.start = sel.start; out.end = sel.end; }
+  return out;
 }
 
-export async function runTurn(store, { message, selection: rawSelection }, options) {
+export async function runTurn(store, { message, selection: rawSelection, threadId: rawThreadId }, options) {
   const { mode, model, effort } = options;
   if (!message || !message.trim()) throw new StudioError('Say something to the Partner first.', 'invalid', 400);
-  const selection = resolveSelection(store, rawSelection);
+  let selection = resolveSelection(store, rawSelection);
   const turnId = uid('turn');
+
+  // Threads keep each exchange beside the material it concerns. A reply in a thread
+  // without a new selection keeps the thread's original target context.
+  let thread = rawThreadId && store.s.threads[rawThreadId];
+  if (thread && !selection && thread.selection) {
+    try { selection = resolveSelection(store, thread.selection); } catch { selection = null; }
+  }
+  if (!thread) {
+    const anchor = selection ? selection.passageIds[selection.passageIds.length - 1] : null;
+    thread = { id: uid('th'), anchorPassageId: anchor, selection, createdAt: new Date().toISOString(), collapsed: false };
+    store.s.threads[thread.id] = thread;
+  }
+  thread.collapsed = false;
+  const threadId = thread.id;
 
   // 1. Snapshot everything the request will contain.
   const config = store.configSnapshot();
@@ -299,11 +323,12 @@ export async function runTurn(store, { message, selection: rawSelection }, optio
   const system = buildSystemPrompt(config);
   const prompt = buildUserPrompt({ doc, selection, conversation: history, request: message.trim(), store, config });
 
-  store.s.conversation.push({ id: uid('m'), role: 'writer', text: message.trim(), selectionText: selection?.text || null, selectionPassageIds: selection?.passageIds || null, turnId, time: new Date().toISOString() });
+  store.s.conversation.push({ id: uid('m'), role: 'writer', text: message.trim(), selectionText: selection?.text || null, selectionPassageIds: selection?.passageIds || null, turnId, threadId, time: new Date().toISOString() });
 
   const record = {
     id: uid('rec'),
     turnId,
+    threadId,
     time: new Date().toISOString(),
     mode,
     requestedModel: mode === 'mock' ? 'mock' : (model || 'claude CLI default'),
@@ -340,7 +365,7 @@ export async function runTurn(store, { message, selection: rawSelection }, optio
   } catch (e) {
     record.status = 'failed';
     record.error = e.message;
-    store.s.conversation.push({ id: uid('m'), role: 'system', text: `Partner request failed: ${e.message} The draft is unchanged.`, turnId, time: new Date().toISOString() });
+    store.s.conversation.push({ id: uid('m'), role: 'system', text: `Partner request failed: ${e.message} The draft is unchanged.`, turnId, threadId, time: new Date().toISOString() });
     store.save();
     throw e;
   }
@@ -353,7 +378,7 @@ export async function runTurn(store, { message, selection: rawSelection }, optio
   if (!raw || !Array.isArray(raw.contributions) || raw.contributions.length === 0) {
     record.status = 'failed';
     record.error = 'Malformed response: no contributions.';
-    store.s.conversation.push({ id: uid('m'), role: 'system', text: 'The Partner returned a malformed reply. The draft is unchanged.', turnId, time: new Date().toISOString() });
+    store.s.conversation.push({ id: uid('m'), role: 'system', text: 'The Partner returned a malformed reply. The draft is unchanged.', turnId, threadId, time: new Date().toISOString() });
     store.save();
     throw new StudioError('The Partner returned a malformed reply. The draft is unchanged.', 'malformed', 502);
   }
@@ -366,9 +391,9 @@ export async function runTurn(store, { message, selection: rawSelection }, optio
     contributionIds.push(contribution.id);
   }
   record.status = 'ok';
-  store.s.conversation.push({ id: uid('m'), role: 'partner', contributionIds, turnId, recordId: record.id, time: new Date().toISOString() });
+  store.s.conversation.push({ id: uid('m'), role: 'partner', contributionIds, turnId, threadId, recordId: record.id, time: new Date().toISOString() });
   store.save();
-  return { turnId, recordId: record.id, contributionIds };
+  return { turnId, threadId, recordId: record.id, contributionIds };
 }
 
 function str(x) { return typeof x === 'string' ? x : ''; }
@@ -415,8 +440,16 @@ function validateContribution(store, c, { index, turnId, record, supplied }) {
     entry.outcome = `displayed ${contribution.options.length} options; draft unchanged`;
   } else if (type === 'observation') {
     const target = str(c.target_passage_id);
-    contribution.targetId = target && store.passage(target) ? target : null;
-    entry.outcome = contribution.targetId ? 'attached to passage; draft unchanged' : 'displayed (no valid passage); draft unchanged';
+    const p = target && store.passage(target);
+    contribution.targetId = p ? target : null;
+    // Link the annotation to the exact words and the passage version it was made against,
+    // so a moved or changed target is shown as stale rather than pointing at unrelated text.
+    const span = str(c.original_text);
+    if (p && span && p.text.includes(span)) {
+      contribution.anchorText = span;
+      contribution.anchorVersion = p.version;
+    }
+    entry.outcome = contribution.targetId ? `annotation on passage${contribution.anchorText ? ' (exact words linked)' : ''}; draft unchanged` : 'displayed (no valid passage); draft unchanged';
   } else if (type === 'understanding_update') {
     const category = ['person', 'undertaking', 'work', 'relationship'].includes(c.understanding_category) ? c.understanding_category : 'work';
     const basis = c.understanding_basis === 'stated' ? 'stated' : 'inferred';

@@ -34,6 +34,7 @@ export function newSession() {
     proposals: {}, // id -> proposal
     policySuggestions: {}, // id -> {id, turnId, text, reason, status}
     contributions: {}, // id -> rendered contribution (for UI)
+    threads: {}, // id -> {id, anchorPassageId|null, selection|null, createdAt, collapsed}
     records: [], // contribution records (provenance), newest last
   };
 }
@@ -46,6 +47,7 @@ export class Store {
       try { this.s = JSON.parse(fs.readFileSync(file, 'utf8')); } catch { this.s = null; }
     }
     if (!this.s) this.s = newSession();
+    this.s.threads ||= {};
   }
 
   save() {
@@ -264,6 +266,26 @@ export class Store {
     const rec = pr.recordId && this.s.records.find((r) => r.id === pr.recordId);
     if (!rec) return;
     rec.events.push({ time: now(), proposalId: pr.id, contributionId: pr.contributionId, type, ...detail });
+  }
+
+  // ---------- threads (conversation kept beside the material it concerns) ----------
+
+  setThread(id, { collapsed }) {
+    const t = this.s.threads[id];
+    if (!t) throw new StudioError('No such thread.', 'missing', 404);
+    if (typeof collapsed === 'boolean') t.collapsed = collapsed;
+    this.save();
+    return t;
+  }
+
+  dismissContribution(id) {
+    const c = this.s.contributions[id];
+    if (!c) throw new StudioError('No such contribution.', 'missing', 404);
+    c.dismissed = true;
+    const rec = this.s.records.find((r) => r.id === c.recordId);
+    if (rec) rec.events.push({ time: now(), type: 'dismissed', contributionId: id });
+    this.save();
+    return c;
   }
 
   // ---------- understanding ----------

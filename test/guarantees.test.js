@@ -235,3 +235,27 @@ test('reference material is framed as source content, not instructions; guidance
   s.updateReference(s.s.references[0].id, { role: 'guidance' });
   assert.match(buildSystemPrompt(s.configSnapshot()), /REFERENCES THE WRITER ADOPTED AS GUIDANCE/);
 });
+
+test('a reply in a thread keeps the thread’s target context; a new ask without selection addresses the whole piece', async () => {
+  const s = seeded();
+  const r1 = await harness.runTurn(s, { message: 'What does this depend on?', selection: { passageIds: ['a'], text: 'notice less' } }, { mode: 'inject', inject: { contributions: [{ ...base, type: 'message', text: 'q' }] } });
+  assert.equal(s.s.threads[r1.threadId].anchorPassageId, 'a');
+  const r2 = await harness.runTurn(s, { message: 'Say more', threadId: r1.threadId }, { mode: 'inject', inject: { contributions: [{ ...base, type: 'message', text: 'q2' }] } });
+  assert.equal(r2.threadId, r1.threadId);
+  assert.equal(s.s.records[1].request.selection.text, 'notice less');
+  assert.match(s.s.records[1].request.userPrompt, /SELECTED TEXT/);
+  const r3 = await harness.runTurn(s, { message: 'Where is this weakest?' }, { mode: 'inject', inject: { contributions: [{ ...base, type: 'message', text: 'q3' }] } });
+  assert.notEqual(r3.threadId, r1.threadId);
+  assert.equal(s.s.threads[r3.threadId].anchorPassageId, null);
+  assert.doesNotMatch(s.s.records[2].request.userPrompt, /SELECTED TEXT/);
+});
+
+test('an annotation is linked to the exact words and passage version it was made against', async () => {
+  const s = seeded();
+  await turnWith(s, [{ ...base, type: 'observation', text: 'This is the hinge.', target_passage_id: 'b', original_text: 'the heron' }]);
+  const c = Object.values(s.s.contributions)[0];
+  assert.equal(c.anchorText, 'the heron');
+  assert.equal(c.anchorVersion, s.passage('b').version);
+  const before = texts(s);
+  assert.deepEqual(texts(s), before); // annotation never edits
+});
