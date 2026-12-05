@@ -996,10 +996,13 @@ function caretAt(x, y) {
 }
 docEl.addEventListener('mousemove', (e) => {
   if (!liveOn) return;
+  // Never get in the way of selecting or asking.
+  if (e.buttons || !window.getSelection().isCollapsed || !askbar.classList.contains('hidden')) { if (tipMark) hideTip(); return; }
   const pEl = e.target.closest?.('.passage');
-  if (!pEl) return;
+  const away = () => { if (tipMark) { clearTimeout(tipTimer); tipTimer = setTimeout(hideTip, 250); } };
+  if (!pEl) return away();
   const c = caretAt(e.clientX, e.clientY);
-  if (!c || !pEl.contains(c.node)) return;
+  if (!c || !pEl.contains(c.node)) return away();
   const pre = document.createRange();
   pre.selectNodeContents(pEl);
   try { pre.setEnd(c.node, c.offset); } catch { return; }
@@ -1030,6 +1033,9 @@ docEl.addEventListener('mousemove', (e) => {
   };
 });
 tip.addEventListener('mouseenter', () => clearTimeout(tipTimer));
+$('#page').addEventListener('scroll', hideTip, { passive: true });
+document.addEventListener('keydown', () => { if (tipMark) hideTip(); }, true);
+document.addEventListener('mousedown', (e) => { if (!tip.contains(e.target)) hideTip(); }, true);
 tip.addEventListener('mouseleave', () => { tipTimer = setTimeout(hideTip, 250); });
 docEl.addEventListener('mouseleave', () => { if (tipMark) { clearTimeout(tipTimer); tipTimer = setTimeout(hideTip, 300); } });
 
