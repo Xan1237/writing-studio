@@ -64,13 +64,14 @@ function renderDoc() {
   docEl.innerHTML = '';
   for (const p of S.doc.passages) docEl.appendChild(makeBlock(p));
   if (activeId) passageEl(activeId)?.focus();
+  renderAllMargins();
 }
 
 function makeBlock(p) {
   const b = document.createElement('div');
   b.className = 'block';
   b.dataset.id = p.id;
-  b.innerHTML = `<button class="keep" contenteditable="false" tabindex="-1"></button><div class="passage" data-id="${p.id}" spellcheck="true"></div><div class="below" contenteditable="false"></div>`;
+  b.innerHTML = `<button class="keep" contenteditable="false" tabindex="-1"></button><div class="passage" data-id="${p.id}" spellcheck="true"></div><aside class="margin" contenteditable="false"></aside><div class="below" contenteditable="false"></div>`;
   const el = $('.passage', b);
   el.contentEditable = 'plaintext-only';
   if (el.contentEditable !== 'plaintext-only') el.contentEditable = 'true';
@@ -128,7 +129,18 @@ function insertBlocksAfter(block, texts) {
   return made;
 }
 
-docEl.addEventListener('input', () => { scheduleSync(); paintHighlights(); updateEmpty(); });
+docEl.addEventListener('input', (e) => {
+  scheduleSync();
+  const pEl = e.target.closest?.('.passage');
+  const id = pEl?.dataset.id;
+  if (id) { scheduleLive(id); renderMargin(id); }
+  // Writing an answer below a margin question re-reads the paragraph that asked, so the question can resolve.
+  const asker = pEl?.dataset.answers;
+  if (asker) { const st = ls(asker); clearTimeout(st.answerTimer); st.answerTimer = setTimeout(() => liveReadNow(asker, { force: true }), 1200); }
+  paintHighlights();
+  updateEmpty();
+  hideTip();
+});
 docEl.addEventListener('keydown', (e) => {
   const el = e.target.closest?.('.passage');
   if (!el) return;
@@ -141,6 +153,7 @@ docEl.addEventListener('keydown', (e) => {
     const [b] = insertBlocksAfter(block, [text.slice(off)]);
     placeCaret($('.passage', b), 0);
     scheduleSync();
+    scheduleLive(el.dataset.id, 250); // a finished paragraph is read straight away
   } else if (e.key === 'Backspace' && caretOffset(el) === 0 && window.getSelection().isCollapsed) {
     const prev = block.previousElementSibling;
     if (!prev) return;
@@ -232,6 +245,14 @@ function paintHighlights() {
     if (el && el.textContent.slice(target.start, target.end) === target.text) { const r = textRange(el, target.start, target.end); if (r) attn.add(r); }
   }
   CSS.highlights.set('ws-attn', attn);
+  const groups = { 'live-q': new Highlight(), 'live-i': new Highlight(), 'live-c': new Highlight() };
+  if (liveOn) {
+    for (const m of liveMarks()) {
+      const r = textRange(passageEl(m.passageId), m.start, m.end);
+      if (r) groups[m.kind === 'interesting' ? 'live-i' : m.kind === 'craft' ? 'live-c' : 'live-q'].add(r);
+    }
+  }
+  for (const [k, h] of Object.entries(groups)) CSS.highlights.set(k, h);
 }
 
 // ---------------------------------------------------------------- Selection → ask
@@ -377,6 +398,7 @@ function renderBelow() {
   bindActions($('#end-threads'));
   updateEmpty();
   paintHighlights();
+  requestAnimationFrame(layoutMargins);
 }
 
 function ghostReplace(pr, p) {
@@ -571,6 +593,7 @@ async function accept(id, btn, editedText) {
     applyState(st, { doc: true });
     const pr = st.proposals[id];
     flash(blockEl(pr.applied?.passageId));
+    if (pr.applied?.passageId) scheduleLive(pr.applied.passageId, 200);
     toast(st.alreadyApplied ? 'Already applied — nothing changed.' : 'Accepted.', false, st.alreadyApplied ? null : { label: 'Undo', fn: () => act('POST', `/api/proposals/${id}/undo`, { passages: domPassages() }, true) });
   } catch (e) { toast(e.message, true); }
 }
@@ -819,6 +842,226 @@ function bindInspector(root) {
   on('[data-rec-toggle]', 'click', (e) => { const id = e.target.dataset.recToggle; expandedRecords.has(id) ? expandedRecords.delete(id) : expandedRecords.add(id); renderInspector(); });
 }
 
+// ---------------------------------------------------------------- Live reading
+
+let liveOn = localStorage.getItem('ws-live') !== 'off';
+const liveSt = {}; // passageId -> {entry, inflight, timer, dismissed:Set, resolved:{q, at}}
+const ls = (id) => (liveSt[id] ||= { entry: null, inflight: null, timer: null, dismissed: new Set(), resolved: null });
+const liveAvailable = () => S?.meta?.live;
+
+function scheduleLive(id, delay) {
+  if (!liveOn || !liveAvailable()) return;
+  const st = ls(id);
+  if (delay == null) {
+    // Read at the end of each sentence without waiting for a pause; otherwise shortly after typing stops,
+    // and at least every few seconds during continuous typing.
+    const text = passageEl(id)?.innerText.replace(/\n+$/, '') || '';
+    delay = /[.?!:;]["”’)]?\s?$/.test(text) ? 150 : 700;
+    if (!st.firstDirty) st.firstDirty = Date.now();
+    if (Date.now() - st.firstDirty > 4000) delay = 0;
+  }
+  clearTimeout(st.timer);
+  st.timer = setTimeout(() => { st.firstDirty = 0; liveReadNow(id); }, delay);
+}
+
+async function liveReadNow(id, { force = false } = {}) {
+  const el = passageEl(id);
+  if (!el || !liveOn) return;
+  const text = el.innerText.replace(/\n+$/, '');
+  const st = ls(id);
+  if (!force && (st.entry?.text === text || st.inflight === text)) return;
+  const seq = (st.seq = (st.seq || 0) + 1);
+  st.inflight = text;
+  renderMargin(id);
+  try {
+    const res = await fetch('/api/live', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ passageId: id, text, passages: domPassages() }) });
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+        let ev; try { ev = JSON.parse(line); } catch { continue; }
+        if (seq < (st.applied || 0)) continue; // a newer read has already landed
+        if (ev.type === 'marks') {
+          // Marks arrive while the Partner is still writing: underline first, remark fills in.
+          st.streaming = { text, notes: ev.notes };
+          paintHighlights();
+        } else if (ev.type === 'done' && Array.isArray(ev.notes)) {
+          st.applied = seq;
+          st.streaming = null;
+          const before = st.entry?.openQuestion;
+          if (before && before !== ev.openQuestion && (force || st.entry.text !== ev.text)) st.resolved = { q: before, at: Date.now(), answered: !ev.openQuestion };
+          st.entry = ev;
+        }
+      }
+    }
+  } catch { /* live reading is best-effort and never blocks writing */ }
+  finally {
+    if (st.inflight === text) st.inflight = null;
+    renderMargin(id);
+    paintHighlights();
+  }
+}
+
+function liveMarks() {
+  const out = [];
+  for (const [id, st] of Object.entries(liveSt)) {
+    const notes = st.streaming ? [...st.streaming.notes, ...(st.entry?.notes || []).filter((n) => !st.streaming.notes.some((x) => x.span === n.span))] : st.entry?.notes;
+    if (!notes?.length) continue;
+    const el = passageEl(id);
+    if (!el) continue;
+    const text = el.textContent;
+    for (const n of notes) {
+      if (st.dismissed.has(n.id)) continue;
+      const i = text.indexOf(n.span);
+      if (i < 0) continue; // the writer changed those words: the mark disappears with them
+      out.push({ ...n, passageId: id, start: i, end: i + n.span.length });
+    }
+  }
+  return out;
+}
+
+function renderAllMargins() { for (const b of docEl.querySelectorAll('.block')) renderMargin(b.dataset.id); }
+
+function renderMargin(id) {
+  const block = blockEl(id);
+  if (!block) return;
+  const m = $('.margin', block);
+  const st = liveSt[id];
+  const el = passageEl(id);
+  if (!liveOn || !st || !el || !el.textContent.trim()) { m.innerHTML = st?.inflight ? '<div class="m-reading"></div>' : ''; return; }
+  const e = st.entry;
+  const current = e && e.text === el.innerText.replace(/\n+$/, '');
+  const parts = [];
+  if (st.inflight) parts.push('<div class="m-reading" title="Reading…"></div>');
+  if (st.resolved && Date.now() - st.resolved.at < 9000) {
+    parts.push(`<div class="m-resolved">${st.resolved.answered ? '✓' : '↻'} <s>${esc(st.resolved.q)}</s></div>`);
+    setTimeout(() => renderMargin(id), 9100);
+  }
+  if (e && (e.claim || e.restsOn || e.openQuestion)) {
+    parts.push(`<div class="m-map ${current ? '' : 'dim'}">
+      ${e.claim ? `<div class="m-claim">${esc(e.claim)}</div>` : ''}
+      ${e.restsOn ? `<div class="m-rests"><span>rests on</span> ${esc(e.restsOn)}</div>` : ''}
+      ${e.openQuestion ? `<button class="m-open" data-answer="${id}" title="Answer it on the page">? ${esc(e.openQuestion)}</button>` : ''}
+    </div>`);
+  }
+  m.innerHTML = parts.join('');
+  const ans = $('[data-answer]', m);
+  if (ans) ans.addEventListener('click', () => answerHere(id, e.openQuestion));
+  requestAnimationFrame(layoutMargins);
+}
+
+// Margin notes sit beside their paragraph, pushed down just enough never to overlap.
+function layoutMargins() {
+  let bottom = -Infinity;
+  for (const b of docEl.querySelectorAll('.block')) {
+    const m = $('.margin', b);
+    if (!m || !m.innerHTML) continue;
+    const want = b.offsetTop + 7;
+    const top = Math.max(want, bottom + 14);
+    m.style.top = `${top - b.offsetTop}px`;
+    bottom = top + m.offsetHeight;
+  }
+}
+window.addEventListener('resize', () => requestAnimationFrame(layoutMargins));
+
+// Answer the Partner's open question by writing — in the essay, right below the paragraph.
+function answerHere(id, q) {
+  const block = blockEl(id);
+  let next = block.nextElementSibling;
+  if (!next || $('.passage', next).textContent.trim()) {
+    [next] = insertBlocksAfter(block, ['']);
+    scheduleSync();
+  }
+  const p = $('.passage', next);
+  p.dataset.q = q;
+  p.dataset.answers = id;
+  placeCaret(p, 0);
+}
+
+// Hover card for a live mark
+const tip = $('#livetip');
+let tipTimer = null;
+let tipMark = null;
+function hideTip() { clearTimeout(tipTimer); tip.classList.add('hidden'); tipMark = null; }
+function caretAt(x, y) {
+  if (document.caretPositionFromPoint) { const c = document.caretPositionFromPoint(x, y); return c && { node: c.offsetNode, offset: c.offset }; }
+  if (document.caretRangeFromPoint) { const r = document.caretRangeFromPoint(x, y); return r && { node: r.startContainer, offset: r.startOffset }; }
+  return null;
+}
+docEl.addEventListener('mousemove', (e) => {
+  if (!liveOn) return;
+  const pEl = e.target.closest?.('.passage');
+  if (!pEl) return;
+  const c = caretAt(e.clientX, e.clientY);
+  if (!c || !pEl.contains(c.node)) return;
+  const pre = document.createRange();
+  pre.selectNodeContents(pEl);
+  try { pre.setEnd(c.node, c.offset); } catch { return; }
+  const off = pre.toString().length;
+  const mark = liveMarks().find((m) => m.passageId === pEl.dataset.id && m.start <= off && off < m.end);
+  if (!mark) { if (tipMark) { clearTimeout(tipTimer); tipTimer = setTimeout(hideTip, 250); } return; }
+  clearTimeout(tipTimer);
+  if (tipMark?.id === mark.id && !tip.classList.contains('hidden')) return;
+  tipMark = mark;
+  const r = textRange(pEl, mark.start, mark.end)?.getBoundingClientRect();
+  const practice = mark.practiceId && S.library.find((x) => x.id === mark.practiceId);
+  const label = { question: 'Question', assumption: 'Assumption', unclear: 'Unclear', interesting: 'Worth more', craft: 'Craft' }[mark.kind];
+  tip.innerHTML = `<div class="lt-kind k-${mark.kind}">${label}</div><div class="lt-remark">${esc(mark.remark)}</div>
+    ${practice ? `<div class="lt-practice">${esc(practice.title)}</div>` : ''}
+    <div class="lt-actions"><button class="btn" data-lt="talk">Talk about this</button><button class="link" data-lt="dismiss">Dismiss</button></div>`;
+  tip.style.left = `${Math.min(window.innerWidth - 320, Math.max(12, (r?.left ?? e.clientX)))}px`;
+  tip.style.top = `${(r?.bottom ?? e.clientY) + 6}px`;
+  tip.classList.remove('hidden');
+  $('[data-lt="dismiss"]', tip).onclick = () => { ls(mark.passageId).dismissed.add(mark.id); hideTip(); paintHighlights(); };
+  $('[data-lt="talk"]', tip).onclick = () => {
+    const rr = textRange(passageEl(mark.passageId), mark.start, mark.end);
+    sel = { passageIds: [mark.passageId], text: mark.span, start: mark.start, end: mark.end, rect: rr.getBoundingClientRect() };
+    hideTip();
+    showAskHint(sel);
+    openAsk();
+    $('#ask-input').value = '';
+    $('#ask-input').placeholder = `You marked this: “${mark.remark}” — reply, or ask…`;
+  };
+});
+tip.addEventListener('mouseenter', () => clearTimeout(tipTimer));
+tip.addEventListener('mouseleave', () => { tipTimer = setTimeout(hideTip, 250); });
+docEl.addEventListener('mouseleave', () => { if (tipMark) { clearTimeout(tipTimer); tipTimer = setTimeout(hideTip, 300); } });
+
+function renderLiveToggle() {
+  const b = $('#live-btn');
+  if (!liveAvailable()) { b.classList.add('hidden'); return; }
+  b.classList.toggle('on', liveOn);
+  b.textContent = liveOn ? 'Live reading' : 'Live reading off';
+  document.body.classList.toggle('live-off', !liveOn);
+}
+$('#live-btn').addEventListener('click', () => {
+  liveOn = !liveOn;
+  localStorage.setItem('ws-live', liveOn ? 'on' : 'off');
+  renderLiveToggle();
+  renderAllMargins();
+  paintHighlights();
+  if (liveOn) primeLive();
+});
+
+function primeLive() {
+  if (!liveAvailable() || !liveOn) return;
+  let i = 0;
+  for (const p of domPassages()) {
+    if (!p.text.trim()) continue;
+    const st = ls(p.id);
+    if (!st.entry && S.live?.[p.id]) st.entry = S.live[p.id];
+    if (st.entry?.text !== p.text) scheduleLive(p.id, 300 + 400 * i++);
+  }
+  renderAllMargins();
+  paintHighlights();
+}
+
 // ---------------------------------------------------------------- Misc
 
 const inspectorVisible = () => !inspector.classList.contains('hidden');
@@ -840,6 +1083,7 @@ $('#copy-btn').addEventListener('click', async () => {
 $('#reset-btn').addEventListener('click', async () => {
   if (!confirm('Start a new session? The draft, threads and records will be cleared.')) return;
   sel = null;
+  for (const k of Object.keys(liveSt)) delete liveSt[k];
   closeInspector();
   act('POST', '/api/reset', null, true);
 });
@@ -860,5 +1104,7 @@ window.addEventListener('beforeunload', () => {
 
 api('GET', '/api/state').then((st) => {
   applyState(st, { doc: true });
+  renderLiveToggle();
+  primeLive();
   if (!domPassages().some((p) => p.text.trim())) passageEl(S.doc.passages[0].id)?.focus();
 }).catch((e) => toast(e.message, true));

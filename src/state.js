@@ -35,6 +35,8 @@ export function newSession() {
     policySuggestions: {}, // id -> {id, turnId, text, reason, status}
     contributions: {}, // id -> rendered contribution (for UI)
     threads: {}, // id -> {id, anchorPassageId|null, selection|null, createdAt, collapsed}
+    live: {}, // passageId -> latest live read {text, notes, claim, restsOn, openQuestion, ...}
+    liveLog: [], // provenance for live reads (capped)
     records: [], // contribution records (provenance), newest last
   };
 }
@@ -48,6 +50,8 @@ export class Store {
     }
     if (!this.s) this.s = newSession();
     this.s.threads ||= {};
+    this.s.live ||= {};
+    this.s.liveLog ||= [];
   }
 
   save() {
@@ -286,6 +290,17 @@ export class Store {
     if (rec) rec.events.push({ time: now(), type: 'dismissed', contributionId: id });
     this.save();
     return c;
+  }
+
+  // ---------- live reading ----------
+
+  recordLiveRead(passageId, entry) {
+    this.s.live[passageId] = entry;
+    this.s.liveLog.push({ time: entry.time, passageId, text: entry.text, model: entry.model, ms: entry.ms, supplied: entry.supplied, notes: entry.notes.map(({ span, kind, practiceId, suppressedPractice }) => ({ span, kind, practiceId, suppressedPractice })), claim: entry.claim, openQuestion: entry.openQuestion });
+    if (this.s.liveLog.length > 300) this.s.liveLog.splice(0, this.s.liveLog.length - 300);
+    // Drop reads for passages that no longer exist.
+    for (const id of Object.keys(this.s.live)) if (!this.passage(id)) delete this.s.live[id];
+    this.save();
   }
 
   // ---------- understanding ----------

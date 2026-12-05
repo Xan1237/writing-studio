@@ -259,3 +259,16 @@ test('an annotation is linked to the exact words and passage version it was made
   const before = texts(s);
   assert.deepEqual(texts(s), before); // annotation never edits
 });
+
+test('live reading: marks stream out of partial replies and only point at real words', async () => {
+  const { partialNotes, validateLive } = await import('../src/live.js');
+  const partial = '{"notes": [{"span":"the blue dot","kind":"unclear","remark":"Which do';
+  const p = partialNotes(partial);
+  assert.equal(p[0].span, 'the blue dot');
+  assert.equal(p[0].complete, false);
+  const text = 'With the blue dot in front of me, I could not tell you.';
+  const v = validateLive({ notes: [{ span: 'the blue dot', kind: 'unclear', remark: 'r', practice_id: 'nope' }, { span: 'not in the text', kind: 'question', remark: 'r', practice_id: '' }], claim: 'c', rests_on: '', open_question: 'q' }, text, new Set(['wp-where-it-catches']));
+  assert.deepEqual(v.notes.map((n) => n.span), ['the blue dot']);
+  assert.equal(v.notes[0].practiceId, '');
+  assert.equal(v.notes[0].suppressedPractice, 'nope');
+});

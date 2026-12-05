@@ -17,6 +17,27 @@ npm start
 
 Open http://127.0.0.1:4321.
 
+## Live reading
+
+The Partner reads along as you write. Nothing has to be asked or pasted.
+
+- **Underlines on your words.** About 1–2 seconds after you finish a sentence, even while you keep
+  typing, the Partner may underline up to two phrases. Wavy means a question, an assumption or something
+  unclear; dotted green means worth more; dashed means craft. Hover over one for the remark and the practice
+  behind it, then *Talk about this* or *Dismiss*. If you change those words, the mark goes with them.
+- **A live map of your argument in the margin.** Beside each paragraph: what it claims, in your
+  words, what it rests on (hover to see it) and the one thing still open.
+- **Answer it on the page.** Click a margin question to get a new line right below, and write your
+  answer into the essay. The paragraph that asked is re-read, and the question ticks itself off (✓).
+- **Live reading** in the top bar turns it on and off.
+
+How it stays fast: two `claude` processes stay running (stream-json in and out, warmed at startup and
+re-warmed when your instructions or practices change). Only the paragraph you changed is re-read. The
+reply streams, so an underline appears as soon as the Partner has written its span, and a read is still
+used after you've typed on. The live layer uses `sonnet` at `low` effort by default (measured at about
+2.3–2.5s for a whole read, with the first mark much sooner). ⌘K requests still use the main model.
+Live marks are annotations only: they never change the draft.
+
 ## Working with the Partner
 
 | Primitive | How it works on the page |
@@ -39,6 +60,9 @@ Options (environment variables):
 | `STUDIO_EFFORT` | CLI default | `claude --effort` level: `low` · `medium` · `high` · `xhigh` · `max` |
 | `CLAUDE_BIN` | `claude` | Path to the Claude Code binary |
 | `STUDIO_DATA` | `data/session.json` | Where the single session is saved |
+| `STUDIO_LIVE_MODEL` | `sonnet` | Model for live reading (`haiku` is slightly faster, but noticed less in testing) |
+| `STUDIO_LIVE_EFFORT` | `low` | Effort for live reading |
+| `STUDIO_LIVE` | on | `0` turns live reading off |
 | `STUDIO_MOCK` | unset | `1` = canned development replies, clearly labelled MOCK (not a demo) |
 
 Tests (edit guarantees, threads, steerability wiring, provenance): `npm test`
