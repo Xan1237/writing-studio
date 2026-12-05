@@ -1,0 +1,16 @@
+{
+  "name": "writing-studio",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Shreni Writing Studio — Demo 01: a writing canvas with a live, inspectable, steerable Partner.",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "mock": "STUDIO_MOCK=1 node server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.17.0"
+  }
+}
